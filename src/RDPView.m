@@ -202,6 +202,8 @@ static const NSEventModifierFlags kFlagRCtl = 0x00002000;
 	if (![self mapPoint:point toX:&x y:&y])
 		return;
 	rdp_session_send_mouse(self.session, x, y, button, down);
+	if (button != 0 && down && self.onInput)
+		self.onInput();
 }
 
 - (void)mouseMoved:(NSEvent*)event
@@ -346,6 +348,8 @@ static const NSEventModifierFlags kFlagRCtl = 0x00002000;
 	if (scancode == 0)
 		return;
 	rdp_session_send_scancode(self.session, scancode, down ? 1 : 0, down && event.isARepeat);
+	if (down && !event.isARepeat && self.onInput)
+		self.onInput();
 }
 
 - (void)keyDown:(NSEvent*)event

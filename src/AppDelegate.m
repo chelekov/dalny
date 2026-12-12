@@ -6,6 +6,7 @@
 #import "ServerEditor.h"
 #import "ServerStore.h"
 #import "SessionWindow.h"
+#import "SSHClient.h"
 
 @implementation AppDelegate
 {
@@ -21,6 +22,7 @@
 - (void)applicationDidFinishLaunching:(NSNotification*)notification
 {
 	_sessions = [NSMutableArray array];
+	[SSHClient removeLeftoverFiles];
 	[[NSNotificationCenter defaultCenter] addObserver:self
 	                                         selector:@selector(sessionFinished:)
 	                                             name:@"DalnySessionFinished"
@@ -28,6 +30,8 @@
 	[self buildMenu];
 	[self buildWindow];
 	[self reload];
+	/* The window is up: this copy works, the update script may delete the previous one. */
+	[Updater confirmLaunch];
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
 		[Updater checkSilently];
 	});
@@ -251,6 +255,21 @@
 	DalnyServer* server = [self selectedServer];
 	if (!server)
 		return;
+	/* One window per desktop. xrdp gives a session to the newest connection, so a second window to
+	 * the same server, user and colour depth would knock the first one off, and both would keep
+	 * reconnecting and knocking each other off. Show the open window instead. */
+	for (SessionWindow* existing in _sessions)
+	{
+		DalnyServer* other = existing.server;
+		BOOL same = other == server || [other.identifier isEqualToString:server.identifier] ||
+		            ([other.host caseInsensitiveCompare:server.host] == NSOrderedSame && other.port == server.port &&
+		             [other.username isEqualToString:server.username] && other.colorDepth == server.colorDepth);
+		if (same)
+		{
+			[existing bringToFront];
+			return;
+		}
+	}
 	SessionWindow* session = [[SessionWindow alloc] initWithServer:server];
 	[_sessions addObject:session];
 	[session showWindow:nil];

@@ -68,6 +68,8 @@
 		server.shareClipboard = [dictionary[@"shareClipboard"] boolValue];
 	if (dictionary[@"sshEnabled"])
 		server.sshEnabled = [dictionary[@"sshEnabled"] boolValue];
+	if (!newIdentity && dictionary[@"autoRepairXrdp"])
+		server.autoRepairXrdp = [dictionary[@"autoRepairXrdp"] boolValue];
 	server.sshHost = [server string:dictionary[@"sshHost"] fallback:@""];
 	server.sshPort = [dictionary[@"sshPort"] respondsToSelector:@selector(integerValue)]
 	                      ? [dictionary[@"sshPort"] integerValue]
@@ -102,6 +104,7 @@
 		@"autoReconnect" : @(self.autoReconnect),
 		@"shareClipboard" : @(self.shareClipboard),
 		@"sshEnabled" : @(self.sshEnabled),
+		@"autoRepairXrdp" : @(self.autoRepairXrdp),
 		@"sshHost" : self.sshHost ?: @"",
 		@"sshPort" : @(self.sshPort),
 		@"sshUsername" : self.sshUsername ?: @"",
@@ -119,6 +122,7 @@
 	[copy removeObjectForKey:@"id"];
 	[copy removeObjectForKey:@"sshPublicKey"];
 	[copy removeObjectForKey:@"languageSetup"];
+	[copy removeObjectForKey:@"autoRepairXrdp"];
 	[copy removeObjectForKey:@"profileBeforeExtreme"];
 	return @{@"kind" : @"dalny-server", @"version" : @1, @"server" : copy};
 }

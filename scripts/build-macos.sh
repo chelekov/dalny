@@ -87,6 +87,13 @@ curl -fL --retry 3 -o openssl.tar.gz \
 	https://github.com/openssl/openssl/releases/download/openssl-3.4.1/openssl-3.4.1.tar.gz
 curl -fL --retry 3 -o freerdp.tar.gz \
 	https://github.com/FreeRDP/FreeRDP/archive/refs/tags/3.33.1.tar.gz
+# Pinned sources: a swapped archive stops the build. OpenSSL's hash matches its published .sha256;
+# change both lines together with the versions above.
+cat > sources.sha256 <<'SUMS'
+002a2d6b30b58bf4bea46c43bdd96365aaf8daa6c428782aa4feee06da197df3  openssl.tar.gz
+6b6da1e7217f924b033da6896e70eb4c4a447c3900d03c0d10179062f0a7d495  freerdp.tar.gz
+SUMS
+shasum -a 256 -c sources.sha256
 
 build_openssl() {
 	local arch="$1"

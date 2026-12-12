@@ -5,6 +5,7 @@
 #import "Keychain.h"
 #import "RDPView.h"
 #import "SSHClient.h"
+#import "ServerDoctor.h"
 #import "ServerStore.h"
 #import <Carbon/Carbon.h>
 #import <Network/Network.h>
@@ -13,6 +14,22 @@
 /* Reconnect backoff in seconds, then 30 s steps until about 5 minutes have passed. */
 static const double kReconnectBackoff[] = {1, 2, 4, 8, 15, 30};
 static const double kReconnectGiveUpSeconds = 300;
+/* A drop ends only after a connection that held this long; shorter ones keep the backoff going. */
+static const double kStableConnectionSeconds = 30;
+/* A connection that showed a picture and was closed by the other side this fast, twice in a row,
+ * means another client took the session (xrdp gives a session to the newest connection). */
+static const double kTakeoverSeconds = 10;
+static const int kTakeoverDrops = 2;
+/* Link indicator: a measurement counts for this long, then it is gone (never "stuck"). */
+static const double kSampleFreshSeconds = 20;
+static const int kSampleKeep = 5;
+/* Link levels for the title-bar indicator. */
+typedef NS_ENUM(NSInteger, DalnyLinkLevel) {
+	DalnyLinkUnknown = 0,
+	DalnyLinkGood = 1,
+	DalnyLinkFair = 2,
+	DalnyLinkPoor = 3,
+};
 
 @implementation SessionWindow
 {
@@ -51,17 +68,36 @@ static const double kReconnectGiveUpSeconds = 300;
 	NSTimer* _resizeTimer;
 	NSSize _fittedRemote;
 
-	/* Lost-link overlay over the picture and the yellow poor-connection notice. */
+	/* Lost-link overlay over the picture and the link indicator in the title bar. */
 	NSView* _overlay;
 	NSTextField* _overlayTitle;
 	NSTextField* _overlayDetail;
 	NSButton* _overlayRetry;
-	NSView* _poorBar;
-	NSTitlebarAccessoryViewController* _poorAccessory;
-	NSTextField* _poorText;
+	NSButton* _overlayRepair;
+	NSView* _speedBar;
+	NSTitlebarAccessoryViewController* _speedAccessory;
+	NSButton* _speedButton;
 	NSButton* _poorSwitch;
-	BOOL _poorDismissed;
-	CFAbsoluteTime _goodSince;
+	NSTextField* _clipNote;
+	NSInteger _clipNoteSerial;
+	NSTimer* _speedTimer;
+	BOOL _speedExpanded;
+	DalnyLinkLevel _linkLevel;
+	CFAbsoluteTime _recoveredUntil;
+	/* Main thread only: {ms, time} pairs, newest last. */
+	NSMutableArray<NSArray<NSNumber*>*>* _pingSamples;
+	NSMutableArray<NSArray<NSNumber*>*>* _responseSamples;
+	int _pingMisses;
+	volatile CFAbsoluteTime _inputAt;
+	volatile int _framesThisSecond;
+	int _framesPerSecond;
+
+	/* Another client takes the session; xrdp problems found over SSH. */
+	volatile CFAbsoluteTime _frameSince;
+	int _shortDrops;
+	int _noFrameFailures;
+	BOOL _xrdpChecked;
+	BOOL _repairRunning;
 
 	BOOL _loopRunning;
 	NSDate* _dropStarted;
@@ -69,7 +105,6 @@ static const double kReconnectGiveUpSeconds = 300;
 	int _lastRemoteHeight;
 	volatile BOOL _stallDrop;
 	volatile BOOL _probeProven;
-	double _rttAverage;
 	volatile CFAbsoluteTime _lastAnswer;
 	volatile BOOL _pingInFlight;
 	volatile CFAbsoluteTime _pathCheckDeadline;
@@ -136,6 +171,13 @@ static void link_thunk(void* ctx, int rttMs, int stalledMs, int proven);
 	_view.translatesAutoresizingMaskIntoConstraints = NO;
 	_view.mapCommandToControl = _server.mapCommandToControl;
 	_view.fitDisplay = ![_server.displayMode isEqualToString:@"fixed"];
+	__weak typeof(self) weakInput = self;
+	_view.onInput = ^{
+		typeof(self) strong = weakInput;
+		/* The first input since the last frame: the next frame is the screen's response. */
+		if (strong && strong->_inputAt == 0)
+			strong->_inputAt = CFAbsoluteTimeGetCurrent();
+	};
 
 	_logScroll = [NSTextView scrollableTextView];
 	_logView = (NSTextView*)_logScroll.documentView;
@@ -195,9 +237,12 @@ static void link_thunk(void* ctx, int rttMs, int stalledMs, int proven);
 	_overlayDetail.alignment = NSTextAlignmentCenter;
 	_overlayRetry = [NSButton buttonWithTitle:@"Переподключиться сейчас" target:self action:@selector(reconnectNow:)];
 	_overlayRetry.controlSize = NSControlSizeLarge;
+	_overlayRepair = [NSButton buttonWithTitle:@"Починить xrdp и переподключиться" target:self action:@selector(repairXrdp:)];
+	_overlayRepair.controlSize = NSControlSizeLarge;
+	_overlayRepair.hidden = YES;
 	NSButton* stop = [NSButton buttonWithTitle:@"Отключиться" target:self action:@selector(disconnect:)];
 	stop.controlSize = NSControlSizeLarge;
-	NSStackView* buttons = [NSStackView stackViewWithViews:@[ _overlayRetry, stop ]];
+	NSStackView* buttons = [NSStackView stackViewWithViews:@[ _overlayRepair, _overlayRetry, stop ]];
 	buttons.orientation = NSUserInterfaceLayoutOrientationHorizontal;
 	buttons.spacing = 12;
 	NSStackView* stack = [NSStackView stackViewWithViews:@[ _overlayTitle, _overlayDetail, buttons ]];
@@ -208,40 +253,44 @@ static void link_thunk(void* ctx, int rttMs, int stalledMs, int proven);
 	[_overlay addSubview:stack];
 	[content addSubview:_overlay positioned:NSWindowAbove relativeTo:_view];
 
-	/* The poor-link notice lives in the title bar (left, after the window buttons), so it never
-	 * covers the remote desktop. Hidden through the accessory controller. */
-	_poorText = [NSTextField labelWithString:@"⚠ Плохое соединение"];
-	_poorText.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
-	_poorText.textColor = NSColor.systemOrangeColor;
-	_poorText.lineBreakMode = NSLineBreakByTruncatingTail;
-	[_poorText setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
-	                                    forOrientation:NSLayoutConstraintOrientationHorizontal];
+	/* Link indicator in the title bar (left, after the window buttons), so it never covers the
+	 * remote desktop: a coloured dot plus «Скорость соединения»; a click shows the live numbers.
+	 * It only shows what -updateLinkIndicator decides from fresh measurements. */
+	_speedButton = [NSButton buttonWithTitle:@"Скорость соединения" target:self action:@selector(toggleSpeedDetails:)];
+	_speedButton.bordered = NO;
+	_speedButton.refusesFirstResponder = YES;
+	_speedButton.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+	[_speedButton setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+	                                       forOrientation:NSLayoutConstraintOrientationHorizontal];
 	_poorSwitch = [NSButton buttonWithTitle:@"Экономия 640×480"
 	                                 target:self
 	                                 action:@selector(toggleExtremeEconomy:)];
 	_poorSwitch.bezelStyle = NSBezelStyleRounded;
 	_poorSwitch.controlSize = NSControlSizeSmall;
 	_poorSwitch.refusesFirstResponder = YES;
+	_poorSwitch.hidden = YES;
 	_poorSwitch.toolTip = @"Переключиться на экстремальную экономию: 640x480, 256 цветов, намного меньше данных.";
-	NSButton* hide = [NSButton buttonWithTitle:@"✕ Скрыть" target:self action:@selector(hidePoorNotice:)];
-	hide.bezelStyle = NSBezelStyleRounded;
-	hide.controlSize = NSControlSizeSmall;
-	hide.font = [NSFont systemFontOfSize:[NSFont systemFontSizeForControlSize:NSControlSizeSmall]
-	                              weight:NSFontWeightSemibold];
-	hide.refusesFirstResponder = YES;
-	hide.toolTip = @"Скрыть предупреждение до следующего подключения.";
-	NSStackView* bar = [NSStackView stackViewWithViews:@[ _poorText, _poorSwitch, hide ]];
+	_clipNote = [NSTextField labelWithString:@""];
+	_clipNote.font = [NSFont systemFontOfSize:11];
+	_clipNote.lineBreakMode = NSLineBreakByTruncatingMiddle;
+	_clipNote.hidden = YES;
+	[_clipNote setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow - 1
+	                                    forOrientation:NSLayoutConstraintOrientationHorizontal];
+	NSStackView* bar = [NSStackView stackViewWithViews:@[ _speedButton, _poorSwitch, _clipNote ]];
 	bar.orientation = NSUserInterfaceLayoutOrientationHorizontal;
 	bar.alignment = NSLayoutAttributeCenterY;
 	bar.spacing = 8;
 	bar.translatesAutoresizingMaskIntoConstraints = NO;
-	_poorBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 520, 28)];
-	[_poorBar addSubview:bar];
-	_poorAccessory = [NSTitlebarAccessoryViewController new];
-	_poorAccessory.view = _poorBar;
-	_poorAccessory.layoutAttribute = NSLayoutAttributeLeft;
-	_poorAccessory.hidden = YES;
-	[self.window addTitlebarAccessoryViewController:_poorAccessory];
+	_speedBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 520, 28)];
+	[_speedBar addSubview:bar];
+	_speedAccessory = [NSTitlebarAccessoryViewController new];
+	_speedAccessory.view = _speedBar;
+	_speedAccessory.layoutAttribute = NSLayoutAttributeLeft;
+	_speedAccessory.hidden = YES;
+	[self.window addTitlebarAccessoryViewController:_speedAccessory];
+	_pingSamples = [NSMutableArray array];
+	_responseSamples = [NSMutableArray array];
+	[self updateLinkIndicator];
 
 	[NSLayoutConstraint activateConstraints:@[
 		[_overlay.leadingAnchor constraintEqualToAnchor:_view.leadingAnchor],
@@ -253,9 +302,9 @@ static void link_thunk(void* ctx, int rttMs, int stalledMs, int proven);
 		[stack.widthAnchor constraintLessThanOrEqualToAnchor:_overlay.widthAnchor constant:-40],
 		[_overlayTitle.widthAnchor constraintLessThanOrEqualToConstant:560],
 		[_overlayDetail.widthAnchor constraintLessThanOrEqualToConstant:560],
-		[bar.leadingAnchor constraintEqualToAnchor:_poorBar.leadingAnchor constant:8],
-		[bar.trailingAnchor constraintLessThanOrEqualToAnchor:_poorBar.trailingAnchor constant:-8],
-		[bar.centerYAnchor constraintEqualToAnchor:_poorBar.centerYAnchor]
+		[bar.leadingAnchor constraintEqualToAnchor:_speedBar.leadingAnchor constant:8],
+		[bar.trailingAnchor constraintLessThanOrEqualToAnchor:_speedBar.trailingAnchor constant:-8],
+		[bar.centerYAnchor constraintEqualToAnchor:_speedBar.centerYAnchor]
 	]];
 }
 
@@ -272,7 +321,9 @@ static void link_thunk(void* ctx, int rttMs, int stalledMs, int proven);
 		self->_overlayRetry.font = [NSFont systemFontOfSize:final ? 18 : 13
 		                                             weight:final ? NSFontWeightSemibold : NSFontWeightRegular];
 		self->_overlayTitle.font = [NSFont systemFontOfSize:final ? 24 : 20 weight:NSFontWeightSemibold];
-		self->_poorAccessory.hidden = YES;
+		self->_overlayRetry.hidden = NO;
+		self->_overlayRepair.hidden = YES;
+		self->_speedAccessory.hidden = YES;
 		self->_overlay.hidden = NO;
 	});
 }
@@ -281,6 +332,57 @@ static void link_thunk(void* ctx, int rttMs, int stalledMs, int proven);
 {
 	dispatch_async(dispatch_get_main_queue(), ^{
 		self->_overlay.hidden = YES;
+	});
+}
+
+- (DalnyServer*)server
+{
+	return _server;
+}
+
+// Main thread. «Подключиться» for a server whose window is already open: show that window instead
+// of opening a second client that would fight it for the same xrdp session.
+- (void)bringToFront
+{
+	if (self.window.miniaturized)
+		[self.window deminiaturize:nil];
+	[self.window makeKeyAndOrderFront:nil];
+	[NSApp activateIgnoringOtherApps:YES];
+	[self appendLog:@"Окно этого сервера уже открыто — показываю его вместо второго подключения."];
+	if (!_cancelled && (!_loopRunning || !_overlay.hidden))
+		[self reconnectNow:nil];
+}
+
+- (void)repairXrdp:(id)sender
+{
+	(void)sender;
+	if (_cancelled || _repairRunning)
+		return;
+	_repairRunning = YES;
+	_overlayRepair.enabled = NO;
+	_overlayDetail.stringValue = @"Перезапускаю xrdp и xrdp-sesman на сервере по SSH…";
+	[self appendLog:@"Чиню xrdp по кнопке."];
+	DalnyServer* server = _server;
+	__weak typeof(self) weakSelf = self;
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSString* failure = [ServerDoctor repairServer:server
+		                                           log:^(NSString* line) {
+			                                           [weakSelf appendLog:line];
+		                                           }];
+		dispatch_async(dispatch_get_main_queue(), ^{
+			typeof(self) strong = weakSelf;
+			if (!strong)
+				return;
+			strong->_repairRunning = NO;
+			strong->_overlayRepair.enabled = YES;
+			if (failure)
+			{
+				strong->_overlayDetail.stringValue = failure;
+				return;
+			}
+			strong->_overlayRepair.hidden = YES;
+			[strong reconnectNow:nil];
+		});
 	});
 }
 
@@ -298,13 +400,6 @@ static void link_thunk(void* ctx, int rttMs, int stalledMs, int proven);
 	}
 	else
 		[self startLoop];
-}
-
-- (void)hidePoorNotice:(id)sender
-{
-	(void)sender;
-	_poorDismissed = YES;
-	_poorAccessory.hidden = YES;
 }
 
 // Session thread. Probe replies prove the session is alive; their silence means nothing.
@@ -351,41 +446,162 @@ static int DalnyPingMs(NSString* host)
 	return ms > 0 ? (int)(ms + 0.5) : -1;
 }
 
-// Ping thread. Real network round trip to the server (ICMP), drives the poor-link notice.
+// Ping thread. Network round trip to the server (ICMP), or -1 when no reply came.
 - (void)networkRtt:(int)rttMs
 {
-	CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-	if (rttMs >= 0)
-	{
-		_rttAverage = _rttAverage > 0 ? _rttAverage * 0.7 + rttMs * 0.3 : rttMs;
-		if (_rttAverage > 800)
-			[self showPoorNotice:[NSString stringWithFormat:@"Плохое соединение: задержка сети %.1f с.", _rttAverage / 1000.0]];
-		else if (_rttAverage < 500)
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (rttMs >= 0)
 		{
-			if (_goodSince == 0)
-				_goodSince = now;
-			if (now - _goodSince >= 10)
-				dispatch_async(dispatch_get_main_queue(), ^{
-					self->_poorAccessory.hidden = YES;
-				});
+			self->_pingMisses = 0;
+			[self addSample:rttMs to:self->_pingSamples];
 		}
-	}
+		else
+			self->_pingMisses += 1;
+		[self updateLinkIndicator];
+	});
 }
 
-
-- (void)showPoorNotice:(NSString*)text
+// Main thread.
+- (void)addSample:(double)ms to:(NSMutableArray<NSArray<NSNumber*>*>*)samples
 {
-	_goodSince = 0;
-	dispatch_async(dispatch_get_main_queue(), ^{
-		if (self->_poorDismissed || !self->_overlay.hidden || self->_cancelled)
-			return;
-		if (self->_poorAccessory.hidden)
-			[self appendLog:text];
-		self->_poorText.stringValue = [@"⚠ " stringByAppendingString:text];
-		self->_poorText.toolTip = @"Связь медленная или прерывается. Экстремальная экономия (640x480, 256 цветов) передаёт намного меньше данных.";
-		self->_poorSwitch.hidden = self->_server.isExtremeEconomy;
-		self->_poorAccessory.hidden = NO;
-	});
+	[samples addObject:@[ @(ms), @(CFAbsoluteTimeGetCurrent()) ]];
+	while (samples.count > kSampleKeep)
+		[samples removeObjectAtIndex:0];
+}
+
+// Main thread. Median of the measurements younger than kSampleFreshSeconds; stale ones are dropped.
+- (double)freshMedian:(NSMutableArray<NSArray<NSNumber*>*>*)samples count:(NSUInteger*)count
+{
+	CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+	NSIndexSet* stale = [samples indexesOfObjectsPassingTest:^BOOL(NSArray<NSNumber*>* sample, NSUInteger index, BOOL* stop) {
+		(void)index;
+		(void)stop;
+		return now - sample[1].doubleValue > kSampleFreshSeconds;
+	}];
+	[samples removeObjectsAtIndexes:stale];
+	*count = samples.count;
+	if (samples.count == 0)
+		return -1;
+	NSMutableArray<NSNumber*>* values = [NSMutableArray array];
+	for (NSArray<NSNumber*>* sample in samples)
+		[values addObject:sample[0]];
+	[values sortUsingSelector:@selector(compare:)];
+	return values[values.count / 2].doubleValue;
+}
+
+// Main thread. Drop every measurement: new connection, new network path or new profile.
+- (void)resetLinkIndicator
+{
+	[_pingSamples removeAllObjects];
+	[_responseSamples removeAllObjects];
+	_pingMisses = 0;
+	_inputAt = 0;
+	_framesThisSecond = 0;
+	_framesPerSecond = 0;
+	_recoveredUntil = 0;
+	_linkLevel = DalnyLinkUnknown;
+	[self updateLinkIndicator];
+}
+
+static NSString* DalnyMs(double ms)
+{
+	if (ms < 0)
+		return @"—";
+	if (ms >= 1000)
+		return [NSString stringWithFormat:@"%.1f с", ms / 1000.0];
+	return [NSString stringWithFormat:@"%.0f мс", ms];
+}
+
+// Main thread. The only place that decides what the indicator says. Poor needs three fresh
+// measurements in a row; no fresh data means "unknown" (grey), never a leftover warning.
+- (void)updateLinkIndicator
+{
+	NSUInteger pingCount = 0;
+	NSUInteger responseCount = 0;
+	double ping = [self freshMedian:_pingSamples count:&pingCount];
+	double response = [self freshMedian:_responseSamples count:&responseCount];
+	DalnyLinkLevel level = DalnyLinkUnknown;
+	if (pingCount > 0 || responseCount > 0)
+	{
+		BOOL poor = (pingCount >= 3 && ping > 800) || (responseCount >= 3 && response > 1500);
+		BOOL fair = (pingCount > 0 && ping > 250) || (responseCount >= 2 && response > 600);
+		level = poor ? DalnyLinkPoor : (fair ? DalnyLinkFair : DalnyLinkGood);
+	}
+	CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+	if (level != _linkLevel)
+	{
+		static NSString* const names[] = {@"нет данных", @"хорошая", @"средняя", @"плохая"};
+		[self appendLog:[NSString stringWithFormat:@"Связь: %@ → %@ (ping %@, отклик экрана %@).", names[_linkLevel],
+		                                           names[level], DalnyMs(ping), DalnyMs(response)]];
+		if (_linkLevel == DalnyLinkPoor && (level == DalnyLinkGood || level == DalnyLinkFair))
+			_recoveredUntil = now + 3;
+		_linkLevel = level;
+	}
+
+	NSColor* color = NSColor.secondaryLabelColor;
+	NSString* word = @"нет данных";
+	switch (level)
+	{
+	case DalnyLinkGood:
+		color = NSColor.systemGreenColor;
+		word = @"хорошая";
+		break;
+	case DalnyLinkFair:
+		color = NSColor.systemYellowColor;
+		word = @"средняя";
+		break;
+	case DalnyLinkPoor:
+		color = NSColor.systemRedColor;
+		word = @"плохая";
+		break;
+	default:
+		break;
+	}
+	NSString* text = @"Скорость соединения";
+	if (now < _recoveredUntil)
+		text = @"Связь восстановлена";
+	else if (_speedExpanded)
+	{
+		NSMutableArray<NSString*>* parts = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"связь %@", word]];
+		[parts addObject:[NSString stringWithFormat:@"задержка %@", pingCount ? DalnyMs(ping)
+		                                                                      : (_pingMisses ? @"нет ответа на ping" : @"—")]];
+		if (responseCount)
+			[parts addObject:[NSString stringWithFormat:@"отклик экрана %@", DalnyMs(response)]];
+		[parts addObject:[NSString stringWithFormat:@"%d кадр/с", _framesPerSecond]];
+		text = [parts componentsJoinedByString:@" · "];
+	}
+	NSMutableAttributedString* title = [[NSMutableAttributedString alloc]
+	    initWithString:level == DalnyLinkUnknown ? @"○ " : @"● "
+	        attributes:@{NSForegroundColorAttributeName : color, NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightBold]}];
+	[title appendAttributedString:[[NSAttributedString alloc]
+	                                  initWithString:text
+	                                      attributes:@{
+		                                      NSForegroundColorAttributeName : level == DalnyLinkPoor ? NSColor.systemRedColor : NSColor.labelColor,
+		                                      NSFontAttributeName : [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold]
+	                                      }]];
+	_speedButton.attributedTitle = title;
+	_speedButton.toolTip = [NSString stringWithFormat:
+	    @"Связь: %@. Зелёный — хорошая, жёлтый — средняя (небольшие задержки), красный — плохая, серый — нет свежих замеров. "
+	    @"Задержка — ping до сервера раз в 5 с, отклик экрана — время от нажатия до новой картинки; учитываются замеры за последние %.0f с. "
+	    @"Нажмите, чтобы %@ цифры.",
+	    word, kSampleFreshSeconds, _speedExpanded ? @"скрыть" : @"показать"];
+	_poorSwitch.hidden = level != DalnyLinkPoor || _server.isExtremeEconomy;
+}
+
+- (void)toggleSpeedDetails:(id)sender
+{
+	(void)sender;
+	_speedExpanded = !_speedExpanded;
+	[self updateLinkIndicator];
+}
+
+// Main thread, once a second while connected: expire old measurements, count frames.
+- (void)speedTick:(NSTimer*)timer
+{
+	(void)timer;
+	_framesPerSecond = _framesThisSecond;
+	_framesThisSecond = 0;
+	[self updateLinkIndicator];
 }
 
 // Switch to or back from the extreme-economy profile and reconnect. The color depth changes,
@@ -435,8 +651,7 @@ static int DalnyPingMs(NSString* host)
 	/* A new depth means a new session size: do not reuse the old remote size. */
 	_lastRemoteWidth = 0;
 	_lastRemoteHeight = 0;
-	_poorAccessory.hidden = YES;
-	_poorDismissed = NO;
+	[self resetLinkIndicator];
 	_view.fitDisplay = ![self isFixedMode];
 	if ([self isFixedMode])
 	{
@@ -690,6 +905,10 @@ static int DalnyPingMs(NSString* host)
 		BOOL changed = self->_pathSignature && ![self->_pathSignature isEqualToString:signature];
 		self->_networkUp = up;
 		self->_pathSignature = signature;
+		if (changed)
+			dispatch_async(dispatch_get_main_queue(), ^{
+				[self resetLinkIndicator];
+			});
 		if (!up)
 		{
 			[self setStatus:@"Нет сети. Жду, пока появится маршрут…"];
@@ -928,6 +1147,12 @@ static int DalnyPingMs(NSString* host)
 	int attempt = 0;
 	NSString* lastReason = @"";
 	NSString* stopMessage = nil;
+	NSString* stopTitle = nil;
+	NSString* stopRetry = nil;
+	BOOL offerRepair = NO;
+	_shortDrops = 0;
+	_noFrameFailures = 0;
+	_xrdpChecked = NO;
 	_giveUp = NO;
 	_credentialsRejected = NO;
 	_immediate = NO;
@@ -1085,7 +1310,10 @@ static int DalnyPingMs(NSString* host)
 		}
 		else
 		{
-			[self setStatus:@"Подключаюсь к рабочему столу…"];
+			[self setStatus:@"Подключаюсь к рабочему столу без SSH-туннеля…"];
+			if (attempt == 0)
+				[self appendLog:@"Внимание: SSH-туннель выключен — рабочий стол открыт в интернет напрямую, защищён только TLS. "
+				                @"Безопаснее включить «Входить через SSH-туннель» в настройках сервера."];
 		}
 
 		RDPParams params;
@@ -1148,9 +1376,10 @@ static int DalnyPingMs(NSString* host)
 		}
 		self->_sawFrame = NO;
 		self->_probeProven = NO;
-		self->_rttAverage = 0;
 		self->_lastAnswer = 0;
+		self->_frameSince = 0;
 		dispatch_async(dispatch_get_main_queue(), ^{
+			[self resetLinkIndicator];
 			/* Offer what is on the Mac clipboard now to the new session. */
 			self->_pasteboardBaseline = -1;
 			self->_view.session = self->_rdp;
@@ -1182,8 +1411,7 @@ static int DalnyPingMs(NSString* host)
 						if (!strong)
 							return;
 						strong->_pingInFlight = NO;
-						if (ms >= 0)
-							[strong networkRtt:ms];
+						[strong networkRtt:ms];
 					});
 				}
 				/* Twice a second: tunnel process, link stall, path-change check. */
@@ -1228,25 +1456,94 @@ static int DalnyPingMs(NSString* host)
 		dispatch_sync(dispatch_get_main_queue(), ^{
 			[self->_view releaseAllKeys];
 			self->_view.session = nil;
-			self->_poorAccessory.hidden = YES;
+			self->_speedAccessory.hidden = YES;
+			[self->_speedTimer invalidate];
+			self->_speedTimer = nil;
 		});
 		rdp_session_destroy(finished);
 		[_tunnel stop];
 		if (_cancelled)
 			break;
 		BOOL hadFrame = _sawFrame;
+		BOOL appStopped = dropReason != nil || generation != _generation;
+		double lived = hadFrame && _frameSince > 0 ? CFAbsoluteTimeGetCurrent() - _frameSince : 0;
 		if (hadFrame)
+		{
+			_lastRemoteWidth = _remoteWidth;
+			_lastRemoteHeight = _remoteHeight;
+			_noFrameFailures = 0;
+			_xrdpChecked = NO;
+		}
+		/* Only a connection that held kStableConnectionSeconds ends the drop. A short one keeps the
+		 * backoff growing and the 5-minute limit running, so a loop of quick drops cannot go on forever. */
+		if (hadFrame && lived >= kStableConnectionSeconds)
 		{
 			attempt = 0;
 			_dropStarted = nil;
-			_lastRemoteWidth = _remoteWidth;
-			_lastRemoteHeight = _remoteHeight;
+			_shortDrops = 0;
 		}
+		else if (hadFrame && !appStopped && !_giveUp && _networkUp && lived < kTakeoverSeconds)
+		{
+			_shortDrops += 1;
+			[self appendLog:[NSString stringWithFormat:@"Сервер закрыл соединение через %.1f с после входа (%d раз подряд). "
+			                                           @"Так бывает, когда этот же сеанс открыт в другом окне или на другом устройстве.",
+			                                           lived, _shortDrops]];
+			if (_shortDrops >= kTakeoverDrops)
+			{
+				stopTitle = @"Сеанс открыт в другом месте";
+				stopMessage = @"Похоже, этот рабочий стол открыт в другом окне Дальнего или на другом устройстве: сервер отдаёт сеанс последнему подключившемуся, и окна выбивали друг друга. "
+				              @"Само переподключение остановлено. Закройте лишнее окно или нажмите «Забрать сеанс сюда».";
+				stopRetry = @"Забрать сеанс сюда";
+				break;
+			}
+		}
+		else if (hadFrame)
+			_shortDrops = 0;
 		/* A stop the app asked for (network change, dead tunnel, stall) is never fatal. */
-		if (dropReason || generation != _generation)
+		if (appStopped)
 		{
 			_giveUp = NO;
 			_credentialsRejected = NO;
+		}
+		/* The tunnel came up but the desktop never showed: maybe xrdp itself is down. Ask over SSH once. */
+		if (!hadFrame && !appStopped && !_giveUp && _server.sshEnabled && _networkUp)
+		{
+			_noFrameFailures += 1;
+			if (_noFrameFailures >= 2 && !_xrdpChecked)
+			{
+				_xrdpChecked = YES;
+				NSString* problem = [ServerDoctor diagnoseServer:_server
+				                                            log:^(NSString* line) {
+					                                            [self appendLog:line];
+				                                            }];
+				if (problem)
+				{
+					BOOL repaired = NO;
+					if (_server.autoRepairXrdp)
+					{
+						[self appendLog:@"Автопочинка xrdp включена — перезапускаю службы на сервере."];
+						NSString* failure = [ServerDoctor repairServer:_server
+						                                           log:^(NSString* line) {
+							                                           [self appendLog:line];
+						                                           }];
+						repaired = failure == nil;
+						if (!repaired)
+							problem = [NSString stringWithFormat:@"%@ Автопочинка не удалась: %@", problem, failure];
+					}
+					if (repaired)
+					{
+						_xrdpChecked = NO;
+						_noFrameFailures = 0;
+						_immediate = YES;
+						attempt = MAX(attempt, 1);
+						continue;
+					}
+					stopTitle = @"Не работает xrdp на сервере";
+					stopMessage = problem;
+					offerRepair = YES;
+					break;
+				}
+			}
 		}
 		if (_giveUp && _credentialsRejected)
 		{
@@ -1294,7 +1591,11 @@ static int DalnyPingMs(NSString* host)
 	NSString* message = stopMessage ?: @"Подключение остановлено.";
 	[self appendLog:message];
 	[self setStatus:message];
-	[self showOverlayTitle:@"Нет подключения" detail:message retry:@"Переподключиться" final:YES];
+	[self showOverlayTitle:stopTitle ?: @"Нет подключения" detail:message retry:stopRetry ?: @"Переподключиться" final:YES];
+	if (offerRepair)
+		dispatch_async(dispatch_get_main_queue(), ^{
+			self->_overlayRepair.hidden = NO;
+		});
 	dispatch_async(dispatch_get_main_queue(), ^{
 		self->_loopRunning = NO;
 	});
@@ -1312,15 +1613,35 @@ static int DalnyPingMs(NSString* host)
 	}
 	_remoteWidth = width;
 	_remoteHeight = height;
+	_framesThisSecond += 1;
+	CFAbsoluteTime inputAt = _inputAt;
+	if (inputAt > 0)
+	{
+		_inputAt = 0;
+		double waited = (CFAbsoluteTimeGetCurrent() - inputAt) * 1000.0;
+		/* Longer than 3 s: the input did not change the screen; this frame is about something else. */
+		if (waited < 3000)
+			dispatch_async(dispatch_get_main_queue(), ^{
+				[self addSample:waited to:self->_responseSamples];
+			});
+	}
 	if (!_sawFrame)
 	{
 		_sawFrame = YES;
+		_frameSince = CFAbsoluteTimeGetCurrent();
 		BOOL reconnected = _lastRemoteWidth > 0 || _dropStarted != nil;
 		dispatch_async(dispatch_get_main_queue(), ^{
 			BOOL wasLost = !self->_overlay.hidden;
 			self->_overlay.hidden = YES;
-			self->_poorDismissed = NO;
 			self->_status.stringValue = @"Подключено.";
+			[self resetLinkIndicator];
+			self->_speedAccessory.hidden = NO;
+			[self->_speedTimer invalidate];
+			self->_speedTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+			                                                     target:self
+			                                                   selector:@selector(speedTick:)
+			                                                   userInfo:nil
+			                                                    repeats:YES];
 			if (wasLost || reconnected)
 			{
 				[self appendLog:@"Связь восстановлена."];
@@ -1371,6 +1692,7 @@ static int DalnyPingMs(NSString* host)
 		if ([ClipboardImage writeDIB:dib toPasteboard:pasteboard])
 		{
 			self->_pasteboardBaseline = pasteboard.changeCount;
+			[self showClipboardNote:@"Картинка с сервера — в буфере Мака" warning:NO];
 			[self appendLog:[NSString stringWithFormat:@"Картинка с сервера в буфере Мака (%@, %lu КБ).",
 			                                           isV5 ? @"CF_DIBV5" : @"CF_DIB",
 			                                           (unsigned long)(dib.length / 1024)]];
@@ -1432,17 +1754,44 @@ static int DalnyPingMs(NSString* host)
 	NSString* text = [pasteboard stringForType:NSPasteboardTypeString];
 	NSString* reason = nil;
 	/* 20 megapixels is about 60 MB as 24-bit DIB, under the 64 MB channel limit. */
-	NSData* dib = [ClipboardImage dibFromPasteboard:pasteboard maxPixels:20000000 reason:&reason];
+	NSString* fileName = nil;
+	NSString* size = nil;
+	NSData* dib = [ClipboardImage dibFromPasteboard:pasteboard maxPixels:20000000 reason:&reason fileName:&fileName size:&size];
 	if (reason)
+	{
 		[self appendLog:reason];
-	if (dib && text && [ClipboardImage isLinkText:text])
+		[self showClipboardNote:reason warning:YES];
+	}
+	/* Finder puts the file name next to a copied file: send the picture, not its name. */
+	if (dib && text && (fileName || [ClipboardImage isLinkText:text]))
 		text = nil;
 	if (!text && !dib)
 		return;
 	rdp_session_set_clipboard(_rdp, text.UTF8String, dib.bytes, dib.length);
 	if (dib)
-		[self appendLog:[NSString stringWithFormat:@"Картинка из буфера Мака передана серверу (%lu КБ).",
-		                                           (unsigned long)(dib.length / 1024)]];
+	{
+		NSString* what = fileName ? [NSString stringWithFormat:@"«%@», %@", fileName, size ?: @""]
+		                          : [NSString stringWithFormat:@"картинка %@", size ?: @""];
+		[self appendLog:[NSString stringWithFormat:@"В буфер сервера: %@ (%lu КБ).", what, (unsigned long)(dib.length / 1024)]];
+		[self showClipboardNote:[NSString stringWithFormat:@"В буфере сервера: %@", what] warning:NO];
+	}
+}
+
+// Main thread. A short line next to the link indicator: what went into the other side's clipboard,
+// or why nothing did. Disappears after 6 s.
+- (void)showClipboardNote:(NSString*)text warning:(BOOL)warning
+{
+	if (_speedAccessory.hidden)
+		return;
+	_clipNote.stringValue = [(warning ? @"⚠ " : @"📋 ") stringByAppendingString:text];
+	_clipNote.textColor = warning ? NSColor.systemOrangeColor : NSColor.secondaryLabelColor;
+	_clipNote.toolTip = text;
+	_clipNote.hidden = NO;
+	NSInteger serial = ++_clipNoteSerial;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		if (self->_clipNoteSerial == serial)
+			self->_clipNote.hidden = YES;
+	});
 }
 
 - (void)windowDidBecomeKey:(NSNotification*)notification
@@ -1549,6 +1898,8 @@ static int DalnyPingMs(NSString* host)
 	[_pasteboardTimer invalidate];
 	[_resizeTimer invalidate];
 	_resizeTimer = nil;
+	[_speedTimer invalidate];
+	_speedTimer = nil;
 	/* Only closing the window ends a session window. Network loss never does. */
 	dispatch_async(dispatch_get_main_queue(), ^{
 		[[NSNotificationCenter defaultCenter] postNotificationName:@"DalnySessionFinished" object:self];

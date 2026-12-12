@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Static checks
         run: bash scripts/check-tree.sh
@@ -33,7 +33,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Build app
         env:
@@ -41,7 +41,7 @@ jobs:
         run: bash scripts/build-macos.sh
 
       - name: Upload Dalny.app
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Dalny-macos
           path: dist/Dalny-macos.zip
@@ -65,7 +65,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Download Dalny.app
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: Dalny-macos
 
@@ -122,19 +122,25 @@ jobs:
       contents: write
     steps:
       - name: Download Dalny.app
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: Dalny-macos
           path: dist
 
+      # gh is preinstalled on the runner: no third-party release action with write access.
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: Дальний ${{ needs.build.outputs.short }} (${{ needs.build.outputs.build }})
-          make_latest: true
-          fail_on_unmatched_files: true
-          files: dist/Dalny-macos.zip
-          body: |
-            CFBundleShortVersionString: ${{ needs.build.outputs.short }}
-            CFBundleVersion: ${{ needs.build.outputs.build }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          SHORT: ${{ needs.build.outputs.short }}
+          BUILD: ${{ needs.build.outputs.build }}
+        run: |
+          set -euo pipefail
+          test -s dist/Dalny-macos.zip
+          sha=$(sha256sum dist/Dalny-macos.zip | cut -d' ' -f1)
+          printf 'CFBundleShortVersionString: %s\nCFBundleVersion: %s\nSHA-256 Dalny-macos.zip: %s\n' "$SHORT" "$BUILD" "$sha" > notes.txt
+          gh release create "$TAG" dist/Dalny-macos.zip \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Дальний $SHORT ($BUILD)" \
+            --notes-file notes.txt \
+            --latest

@@ -13,6 +13,8 @@ for p in $(pgrep -u "$uid" 2>/dev/null); do
   case "$d" in :*) ;; *) continue ;; esac
   n=${d#:}; n=${n%%.*}
   case "$n" in ''|*[!0-9]*) continue ;; esac
+  # A process can outlive its X server and keep a dead DISPLAY: only live displays count.
+  [ -S "/tmp/.X11-unix/X$n" ] || continue
   b=$(printf '%s\n' "$env" | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' | head -n 1)
   score=$n
   [ -n "$b" ] && score=$((score + 1000))

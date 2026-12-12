@@ -7,6 +7,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, assign) RDPSession* session;
 @property(nonatomic) BOOL mapCommandToControl;
 @property(nonatomic) BOOL fitDisplay;
+/* Main thread. Called on a key press or a mouse click sent to the server (screen response timing). */
+@property(nonatomic, copy, nullable) void (^onInput)(void);
 - (void)updateFrameWithBytes:(const uint8_t*)bytes
                        width:(int)width
                       height:(int)height

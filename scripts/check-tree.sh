@@ -114,7 +114,7 @@ if [ "$(grep -c 'DalnySessionFinished' src/SessionWindow.m)" != "1" ] ||
 	echo "SessionWindow must post DalnySessionFinished only from windowWillClose" >&2
 	exit 1
 fi
-for text in 'Связь потеряна — переподключаюсь… (попытка %d)' 'Переподключиться сейчас' 'Плохое соединение' \
+for text in 'Связь потеряна — переподключаюсь… (попытка %d)' 'Переподключиться сейчас' 'Скорость соединения' \
 	'Переключиться на экстремальную экономию' 'kReconnectBackoff\[\] = {1, 2, 4, 8, 15, 30}' 'checkAlive'; do
 	if ! grep -q -- "$text" src/SessionWindow.m; then
 		echo "SessionWindow is missing: $text" >&2
@@ -133,6 +133,37 @@ fi
 if ! grep -q '"extreme"' src/Server.m || ! grep -q 'self.colorDepth = 8' src/Server.m ||
 	! grep -q 'Экстремальная экономия' src/ServerEditor.m || ! grep -q 'profile == 3' src/session.mm; then
 	echo "extreme economy profile is incomplete" >&2
+	exit 1
+fi
+
+# 1.0.15: one window per server, takeover stop, backoff only reset by a stable connection,
+# indicator decided in one place from fresh samples.
+for text in 'kStableConnectionSeconds' 'kTakeoverDrops' 'Сеанс открыт в другом месте' 'kSampleFreshSeconds' \
+	'- (void)updateLinkIndicator' 'ServerDoctor diagnoseServer'; do
+	if ! grep -q -- "$text" src/SessionWindow.m; then
+		echo "SessionWindow is missing: $text" >&2
+		exit 1
+	fi
+done
+if ! grep -q 'bringToFront' src/AppDelegate.m; then
+	echo "AppDelegate must reuse an open session window for the same server" >&2
+	exit 1
+fi
+if ! grep -q 'FreeRDP_RdpSecurity, FALSE' src/session.mm; then
+	echo "Standard RDP Security must stay off" >&2
+	exit 1
+fi
+# Supply chain: actions pinned by full SHA, source archives checked.
+if grep -nE 'uses: [^ ]+@v[0-9]' .github/workflows/*.yml; then
+	echo "pin every action by its full commit SHA" >&2
+	exit 1
+fi
+if ! grep -q 'shasum -a 256 -c sources.sha256' scripts/build-macos.sh; then
+	echo "build-macos.sh must verify the source archives" >&2
+	exit 1
+fi
+if ! grep -q 'confirmLaunch' src/AppDelegate.m || ! grep -q 'Dalny.app.old\|dest}.old' src/Updater.m; then
+	echo "the updater must keep the old copy until the new one starts" >&2
 	exit 1
 fi
 

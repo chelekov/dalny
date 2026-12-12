@@ -7,6 +7,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) BOOL running;
 
 + (NSURL*)knownHostsURL;
+/* Deletes key and password files a crashed or killed copy left in $TMPDIR/dalny. Call once at launch,
+ * before any session starts. */
++ (void)removeLeftoverFiles;
 + (BOOL)generateEd25519PublicKey:(NSString* _Nullable* _Nullable)publicKey
                       privateKey:(NSString* _Nullable* _Nullable)privateKey
                            error:(NSError* _Nullable* _Nullable)error;

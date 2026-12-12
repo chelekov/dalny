@@ -520,26 +520,67 @@ willPerformHTTPRedirection:(NSHTTPURLResponse*)response
 	return errText.length ? errText : @"ok";
 }
 
++ (NSString*)launchMarkerPath
+{
+	NSString* support = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject
+	    ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
+	return [[support stringByAppendingPathComponent:@"Dalny"] stringByAppendingPathComponent:@"update-pending"];
+}
+
++ (void)confirmLaunch
+{
+	NSString* marker = [self launchMarkerPath];
+	if ([[NSFileManager defaultManager] fileExistsAtPath:marker])
+	{
+		[[NSFileManager defaultManager] removeItemAtPath:marker error:NULL];
+		[DalnyLog append:@"Обновление установлено, новая версия запустилась."];
+	}
+}
+
 + (BOOL)swapStagedApp:(NSString*)staged over:(NSString*)destination error:(NSError**)error
 {
 	NSString* scriptPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
 	                                            [NSString stringWithFormat:@"dalny-update-%@.sh", [NSUUID UUID].UUIDString]];
+	/* Keep the old copy as Dalny.app.old until the new one proves it starts (+confirmLaunch removes
+	 * the marker); otherwise put the old copy back. The log goes to ~/Library/Logs/Dalny/update.log. */
 	NSString* script = @"#!/bin/bash\n"
-	                   "set -eu\n"
+	                   "set -u\n"
 	                   "pid=\"$1\"\n"
 	                   "src=\"$2\"\n"
 	                   "dest=\"$3\"\n"
+	                   "marker=\"$4\"\n"
+	                   "logdir=\"$HOME/Library/Logs/Dalny\"\n"
+	                   "/bin/mkdir -p \"$logdir\"\n"
+	                   "exec >>\"$logdir/update.log\" 2>&1\n"
+	                   "say() { echo \"$(/bin/date '+%Y-%m-%d %H:%M:%S') $*\"; }\n"
+	                   "say \"update: waiting for pid $pid\"\n"
 	                   "while /bin/kill -0 \"$pid\" 2>/dev/null; do /bin/sleep 0.2; done\n"
 	                   "next=\"${dest}.new\"\n"
+	                   "old=\"${dest}.old\"\n"
 	                   "parent=\"${src%/*}\"\n"
 	                   "/bin/rm -rf \"$next\"\n"
-	                   "/usr/bin/ditto \"$src\" \"$next\"\n"
+	                   "if ! /usr/bin/ditto \"$src\" \"$next\"; then say 'copy failed, keeping the old app'; /bin/rm -rf \"$next\" \"$parent\"; /usr/bin/open \"$dest\"; exit 1; fi\n"
 	                   "/usr/bin/xattr -dr com.apple.quarantine \"$next\" || true\n"
-	                   "/bin/rm -rf \"$dest\"\n"
-	                   "/bin/mv \"$next\" \"$dest\"\n"
-	                   "/usr/bin/xattr -dr com.apple.quarantine \"$dest\" || true\n"
+	                   "/bin/rm -rf \"$old\"\n"
+	                   "if [ -e \"$dest\" ] && ! /bin/mv \"$dest\" \"$old\"; then say 'cannot move the old app aside'; /bin/rm -rf \"$next\" \"$parent\"; /usr/bin/open \"$dest\"; exit 1; fi\n"
+	                   "if ! /bin/mv \"$next\" \"$dest\"; then say 'cannot put the new app in place, restoring'; /bin/mv \"$old\" \"$dest\"; /bin/rm -rf \"$next\" \"$parent\"; /usr/bin/open \"$dest\"; exit 1; fi\n"
 	                   "/bin/rm -rf \"$parent\"\n"
-	                   "/usr/bin/open \"$dest\"\n";
+	                   "/bin/mkdir -p \"${marker%/*}\"\n"
+	                   "echo \"$dest\" >\"$marker\"\n"
+	                   "say 'new app in place, starting it'\n"
+	                   "/usr/bin/open \"$dest\"\n"
+	                   "for i in $(/usr/bin/seq 1 90); do\n"
+	                   "  if [ ! -e \"$marker\" ]; then say 'new app started, removing the old copy'; /bin/rm -rf \"$old\"; exit 0; fi\n"
+	                   "  /bin/sleep 1\n"
+	                   "done\n"
+	                   "say 'new app did not confirm its start in 90 s, restoring the previous version'\n"
+	                   "/usr/bin/pkill -f \"$dest/Contents/MacOS/\" 2>/dev/null || true\n"
+	                   "/bin/sleep 1\n"
+	                   "/bin/rm -rf \"$dest\"\n"
+	                   "/bin/mv \"$old\" \"$dest\"\n"
+	                   "/bin/rm -f \"$marker\"\n"
+	                   "/usr/bin/open \"$dest\"\n"
+	                   "exit 1\n";
 	NSError* writeError = nil;
 	if (![script writeToFile:scriptPath atomically:YES encoding:NSUTF8StringEncoding error:&writeError])
 	{
@@ -550,7 +591,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse*)response
 	chmod(scriptPath.fileSystemRepresentation, 0700);
 	NSString* pidText = [NSString stringWithFormat:@"%d", getpid()];
 	char* argv[] = {(char*)"/bin/bash", (char*)scriptPath.fileSystemRepresentation, (char*)pidText.UTF8String,
-	                (char*)staged.fileSystemRepresentation, (char*)destination.fileSystemRepresentation, NULL};
+	                (char*)staged.fileSystemRepresentation, (char*)destination.fileSystemRepresentation,
+	                (char*)[self launchMarkerPath].fileSystemRepresentation, NULL};
 	posix_spawnattr_t attr;
 	posix_spawnattr_init(&attr);
 	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);

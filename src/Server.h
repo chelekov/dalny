@@ -17,6 +17,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL autoReconnect;
 @property(nonatomic) BOOL shareClipboard;
 @property(nonatomic) BOOL sshEnabled;
+/* Restart xrdp over SSH (sudo -n) by itself when the desktop is down but SSH works. Off by
+ * default and never imported: it runs a command as root on the server. */
+@property(nonatomic) BOOL autoRepairXrdp;
 @property(nonatomic, copy) NSString* sshHost;
 @property(nonatomic) NSInteger sshPort;
 @property(nonatomic, copy) NSString* sshUsername;

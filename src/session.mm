@@ -799,7 +799,9 @@ static void apply_graphics(rdpSettings* settings, const RDPParams* params)
 	freerdp_settings_set_bool(settings, FreeRDP_Authentication, TRUE);
 	freerdp_settings_set_bool(settings, FreeRDP_TlsSecurity, TRUE);
 	freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, TRUE);
-	freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, TRUE);
+	/* Standard RDP Security has no certificate check: a server or a man in the middle could pick it
+	 * and skip the trust-on-first-use fingerprint. xrdp speaks TLS (security_layer=negotiate or tls). */
+	freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, FALSE);
 	freerdp_settings_set_bool(settings, FreeRDP_NegotiateSecurityLayer, TRUE);
 	freerdp_settings_set_bool(settings, FreeRDP_ExtSecurity, FALSE);
 	freerdp_settings_set_bool(settings, FreeRDP_FastPathInput, TRUE);

@@ -102,25 +102,81 @@ static void put_le16(uint8_t* p, uint16_t v)
 
 + (NSData*)dibFromPasteboard:(NSPasteboard*)pasteboard maxPixels:(NSUInteger)maxPixels reason:(NSString**)reason
 {
-	if (reason)
-		*reason = nil;
-	if ([pasteboard availableTypeFromArray:@[ NSPasteboardTypeFileURL ]])
+	return [self dibFromPasteboard:pasteboard maxPixels:maxPixels reason:reason fileName:NULL size:NULL];
+}
+
+// One picture file copied in Finder: its bitmap, read from disk. nil otherwise (*reason says why).
++ (NSBitmapImageRep*)pictureFileOnPasteboard:(NSPasteboard*)pasteboard name:(NSString**)name reason:(NSString**)reason
+{
+	NSArray<NSURL*>* urls = [pasteboard readObjectsForClasses:@[ [NSURL class] ]
+	                                                  options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
+	static NSSet<NSString*>* pictures;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		pictures = [NSSet setWithArray:@[ @"png", @"jpg", @"jpeg", @"heic", @"heif", @"tif", @"tiff", @"gif", @"bmp", @"webp" ]];
+	});
+	NSURL* url = urls.count == 1 ? urls.firstObject : nil;
+	if (!url || ![pictures containsObject:url.pathExtension.lowercaseString])
 	{
 		if (reason)
-			*reason = @"Файлы через буфер обмена не передаются, только текст и картинки.";
+			*reason = urls.count > 1 ? @"Скопировано несколько файлов: через буфер передаётся одна картинка, файлы — нет."
+			                         : @"Скопирован файл, а не картинка: через буфер передаются только текст и картинки (и один файл-картинка).";
 		return nil;
 	}
+	id bytes = nil;
+	[url getResourceValue:&bytes forKey:NSURLFileSizeKey error:NULL];
+	if ([bytes isKindOfClass:[NSNumber class]] && [bytes unsignedLongLongValue] > 100ull * 1024 * 1024)
+	{
+		if (reason)
+			*reason = [NSString stringWithFormat:@"Файл «%@» больше 100 МБ, через буфер не передаю.", url.lastPathComponent];
+		return nil;
+	}
+	NSBitmapImageRep* rep = [NSBitmapImageRep imageRepWithContentsOfFile:url.path];
+	if (!rep.CGImage)
+	{
+		if (reason)
+			*reason = [NSString stringWithFormat:@"Не удалось прочитать картинку из файла «%@».", url.lastPathComponent];
+		return nil;
+	}
+	if (name)
+		*name = url.lastPathComponent;
+	return rep;
+}
+
++ (NSData*)dibFromPasteboard:(NSPasteboard*)pasteboard
+                   maxPixels:(NSUInteger)maxPixels
+                      reason:(NSString**)reason
+                    fileName:(NSString**)fileName
+                        size:(NSString**)size
+{
+	if (reason)
+		*reason = nil;
+	if (fileName)
+		*fileName = nil;
+	if (size)
+		*size = nil;
 	/* Screenshots (⌘⌃⇧4) put PNG, Preview and Safari put TIFF (often PNG too). Anything else
 	 * NSImage can read (JPEG, HEIC, PDF from Preview) is drawn into a bitmap, but only when there
-	 * is no text: rich text from editors also carries a PDF picture of itself. */
+	 * is no text: rich text from editors also carries a PDF picture of itself. A file copied in
+	 * Finder comes with its icon as TIFF: never send that, read the file itself if it is a picture. */
 	CGImageRef image = NULL;
-	NSString* type = [pasteboard availableTypeFromArray:@[ NSPasteboardTypePNG, NSPasteboardTypeTIFF ]];
-	NSData* data = type ? [pasteboard dataForType:type] : nil;
-	NSBitmapImageRep* rep __attribute__((objc_precise_lifetime)) = data.length ? [NSBitmapImageRep imageRepWithData:data] : nil;
+	NSBitmapImageRep* rep __attribute__((objc_precise_lifetime)) = nil;
+	if ([pasteboard availableTypeFromArray:@[ NSPasteboardTypeFileURL ]])
+	{
+		rep = [self pictureFileOnPasteboard:pasteboard name:fileName reason:reason];
+		if (!rep)
+			return nil;
+	}
+	else
+	{
+		NSString* type = [pasteboard availableTypeFromArray:@[ NSPasteboardTypePNG, NSPasteboardTypeTIFF ]];
+		NSData* data = type ? [pasteboard dataForType:type] : nil;
+		rep = data.length ? [NSBitmapImageRep imageRepWithData:data] : nil;
+	}
 	image = rep.CGImage;
 	/* Keeps the CGImage below alive until the end of the method. */
 	NSImage* fallback __attribute__((objc_precise_lifetime)) = nil;
-	if (!image && ![pasteboard availableTypeFromArray:@[ NSPasteboardTypeString ]] &&
+	if (!image && ![pasteboard availableTypeFromArray:@[ NSPasteboardTypeString, NSPasteboardTypeFileURL ]] &&
 	    [NSImage canInitWithPasteboard:pasteboard])
 	{
 		fallback = [[NSImage alloc] initWithPasteboard:pasteboard];
@@ -134,6 +190,8 @@ static void put_le16(uint8_t* p, uint16_t v)
 	size_t height = CGImageGetHeight(image);
 	if (width == 0 || height == 0)
 		return nil;
+	if (size)
+		*size = [NSString stringWithFormat:@"%zu×%zu", width, height];
 	if ((unsigned long long)width * height > maxPixels)
 	{
 		if (reason)

@@ -145,7 +145,7 @@ An already installed copy from before the bundle id was `app.dalny.client` will 
 - Each attempt restarts the SSH tunnel on a newly reserved local port. Path down → abort and wait for a satisfied path (the old `sleepSeconds` returned at once while offline and spun the loop; fixed). Path change while the session is proven alive → 6 s check: if a probe is answered, keep the session; otherwise reconnect at once. Without proven probes → immediate clean reconnect as before.
 - Same xrdp session on reconnect: same user, same bpp, and in fit/full-screen modes the last remote size (`_lastRemoteWidth/Height`) instead of the current view size; after the first frame the window size is requested again through Display Control.
 - A stop requested by the app (`session->stop`, generation change, dead tunnel, stall) is never fatal. Auth errors (credentials dialog), certificate rejection, `PRE/POST_CONNECT_FAILED`, SSH host key and rejected key still stop auto-reconnect (1.0.4 behavior); the window stays with the overlay and the manual button.
-- Poor connection: smoothed probe RTT > 800 ms or no answer for 3 s (proven) shows a yellow non-blocking bar at the top of the picture: «Плохое соединение: …», button «Переключиться на экстремальную экономию», «Скрыть». It hides after 10 s of RTT < 500 ms.
+- Poor connection: replaced in 1.0.15 by the link indicator (see «Fixed in 1.0.15»).
 - Extreme economy profile `graphics = "extreme"` (`profileIndex` 3): 640x480 fixed, 8 bpp (256 colors; there is no 1-bit/black-and-white mode in RDP to xrdp), RemoteFX and NSCodec off, wallpaper/themes/menu animations/full-window drag/font smoothing/desktop composition off, cursor shadow and blinking off, bitmap cache and RDP 6.1 compression on, connection type modem. No frame-rate setting exists outside GFX. Switching from the session window (bar button or menu **Подключение → Экстремальная экономия**) asks first, saves the previous profile in `profileBeforeExtreme` (servers.json, not exported), and reconnects; choosing the menu item again restores it. The editor shows a hint per profile, including the separate-session note.
 
 ### Fixed in 1.0.9
@@ -184,17 +184,39 @@ An already installed copy from before the bundle id was `app.dalny.client` will 
 
 - «Плохое соединение: ответ сервера 14.6 с» on a healthy link: the probe delay was used as latency, but xorgxrdp replies to Refresh Rect only when the screen changes, so the "RTT" was the time until the next screen change. Probe replies now only prove liveness (`_lastAnswer`). Latency comes from one ICMP echo every 5 s to the SSH host (or the RDP host without SSH) via `/sbin/ping -c 1 -W 2000`; no reply (ICMP filtered) means no notice. Do not ping or connect to the SSH port for latency: repeated pre-auth connections trip fail2ban.
 
-### Pending for the next release
+### Fixed in 1.0.14
 
 - Universal app (x86_64+arm64), native on Apple Silicon. Before, the release was x86_64 only and an M1 Mac without Rosetta could not open it.
 - Each library is bundled once, under its install name. The aliases (`libfoo.dylib`, `libfoo.3.33.1.dylib`) were full copies: 23.7 MB of Frameworks held 9.9 MB of distinct code. `verify-bundle.sh` now fails on an alias, on identical files, and on an `@rpath` dependency missing from Frameworks, in every slice.
 - CI: the `apple-silicon` job (`macos-15`, arm64) downloads the artifact, runs `codesign --verify --deep --strict`, dlopens every bundled library natively and starts the app with `DYLD_PRINT_LIBRARIES`. The `release` job needs it, so an arm64 slice that does not load is never published.
 - Update check survives the anonymous API limit (60 requests/hour per IP, often used up by other users of the same VPN exit): on a 403/429 rate-limit reply without a token, `latestReleaseFromWebWithError:` reads the tag from the `https://github.com/<repo>/releases/latest` redirect and downloads `https://github.com/<repo>/releases/download/<tag>/Dalny-macos.zip`. Neither URL counts against the API limit. Build number is unknown there, so short versions are compared.
 
+### Fixed in 1.0.15
+
+- Owner report: the session reconnected every 2–3 s for 10 minutes. Two session windows (an old one in auto-retry and a new one) were connected to the same xrdp desktop. xrdp gives a session to the newest connection and drops the previous one (`~/.xorgxrdp.N.log`: `rdpClientConGotConnection: marking only clientCon … for disconnect`, two clientCon addresses alternating); the dropped window reconnected within 1–2 s and dropped the other. Every successful connect reset `attempt` and the 5-minute limit, so it never stopped.
+  - `AppDelegate -connect:` reuses an open `SessionWindow` for the same server (same identifier, or same host, port, user and colour depth): `-bringToFront` shows it and reconnects at once if it was waiting or stopped.
+  - A drop ends only after a connection that held `kStableConnectionSeconds` (30 s). Shorter ones keep the backoff and the give-up timer running.
+  - Takeover: a connection that showed a picture and was closed by the other side within `kTakeoverSeconds` (10 s), with the network up and no app-requested stop, `kTakeoverDrops` (2) times in a row, stops the loop with «Сеанс открыт в другом месте» and the button «Забрать сеанс сюда». xrdp 0.9 sends no reason for this disconnect, so lifetime is the only signal.
+- Owner report: «⚠ Плохое соединение» stayed in the title bar on a healthy link. A ping with no reply was skipped (`if (ms >= 0)`), so the smoothed average froze at the last bad value and the notice only went away after a reconnect. Replaced by the link indicator (backlog item 1):
+  - Left title-bar accessory `_speedAccessory`: a borderless button «● Скорость соединения»; the dot is green/yellow/red/grey. A click toggles live numbers (ping median, screen response median, frames per second). «Экономия 640×480» shows only when the level is poor. No «Скрыть»: the indicator is neutral.
+  - `-updateLinkIndicator` is the only place that decides the level, on the main thread, every second (`speedTick:`) and on every sample. Samples live `kSampleFreshSeconds` (20 s), at most `kSampleKeep` (5) per source; medians, not averages. Poor needs 3 fresh pings > 800 ms or 3 screen responses > 1.5 s; fair: ping > 250 ms or 2 responses > 600 ms; no fresh data → grey «нет данных», never a leftover warning. A ping with no reply counts as a miss, not as bad.
+  - Screen response: `RDPView.onInput` stamps the first key press or click since the last frame; the next frame within 3 s is a sample. It runs through the tunnel, so it works when ICMP is filtered.
+  - Reset on every connect, path change and profile switch. Every level change is logged («Связь: хорошая → плохая (ping …, отклик экрана …)»), and poor → better shows «Связь восстановлена» for 3 s.
+  - Still no TCP connects to the SSH port for latency (fail2ban, see 1.0.13).
+- xrdp check and repair (backlog item 3), `ServerDoctor`: when the SSH tunnel is up but the desktop fails twice without a frame, the session runs a script over SSH (`systemctl is-active xrdp xrdp-sesman`, `ss -ltn` for the RDP port). A stopped service or a port nobody listens on stops the loop with the reason and «Починить xrdp и переподключиться»: `sudo -n systemctl restart xrdp-sesman xrdp`, which needs the one-line sudoers rule from the README. The server checkbox `autoRepairXrdp` (off by default, never exported or imported) repairs without the button. `check-tree.sh` still forbids sudo in `LanguageSetup.m` and `resources/server/*`; only `ServerDoctor.m` uses it.
+- Clipboard: one picture file copied in Finder (png, jpg, jpeg, heic, heif, tif, tiff, gif, bmp, webp, up to 100 MB) is read from disk and sent as a picture; its file name (the text Finder adds) is not sent. Before, any file URL on the pasteboard was refused with a log line only, which looked like "pictures sometimes do not paste". A title-bar note (`_clipNote`, 6 s) says what went into the other side's clipboard or why nothing did.
+- `resources/server/setup.sh` picks only live X displays (`/tmp/.X11-unix/X<n>` exists). Before, a process that outlived its X server kept `DISPLAY=:14`, scored highest, and every quiet check ran against a dead display.
+- Review item 4: actions pinned by full SHA (Dependabot for github-actions), OpenSSL and FreeRDP archives checked with `shasum -a 256 -c`, the release published with `gh release create` (no third-party action with `contents: write`); release notes carry the zip SHA-256.
+- Review item 5: `FreeRDP_RdpSecurity` is FALSE (TLS or NLA only). Without the SSH tunnel the log warns that the desktop is reachable directly.
+- Review item 6: key, password and generated key files live in `$TMPDIR/dalny/<uuid>` (0700); `+[SSHClient removeLeftoverFiles]` empties it at launch.
+- Review item 7: the update script keeps `<app>.old` until the new copy calls `+[Updater confirmLaunch]` (deletes `~/Library/Application Support/Dalny/update-pending` after the window is up); after 90 s without it the old copy is put back. Log: `~/Library/Logs/Dalny/update.log`.
+- Review items 8–9: README explains the Keychain prompt after updates (ad-hoc signature) and has «Защита сервера» (sshd without passwords, `ufw limit`, fail2ban, unattended-upgrades, `sshd -T` check) and «Починка xrdp из Дальнего».
+- Still open: review item 1 (signed updates, needs a CI secret from the owner); backlog items 2 (interface languages) and 4 (SSH terminal).
+
 ## Known limits
 
 - No sound, drive, or printer redirection.
-- No file copy through the clipboard. xrdp itself moves pictures only as `image/bmp` on the X side; the server helper `dalny-clipboard` adds `image/png` (and back).
+- No file copy through the clipboard (one picture file from the Mac goes as a picture). xrdp itself moves pictures only as `image/bmp` on the X side; the server helper `dalny-clipboard` adds `image/png` (and back).
 - Changing 8/16/32-bit color starts a different xrdp session.
 - 8 bpp needs xrdp to accept 8-bit clients (stock xrdp 0.9 does). Not tested live yet.
 - Unicode keyboard mode is intentionally absent.

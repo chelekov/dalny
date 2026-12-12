@@ -20,6 +20,7 @@
 	NSTextField* _bppWarning;
 	NSButton* _mapCommand;
 	NSButton* _reconnect;
+	NSButton* _autoRepair;
 	NSButton* _clipboard;
 	NSButton* _sshEnabled;
 	NSButton* _advancedToggle;
@@ -119,6 +120,8 @@
 	_mapCommand = [NSButton checkboxWithTitle:@"Клавиша ⌘ работает как Ctrl" target:nil action:NULL];
 	_reconnect = [NSButton checkboxWithTitle:@"Переподключаться само, если связь пропала" target:nil action:NULL];
 	_clipboard = [NSButton checkboxWithTitle:@"Общий буфер обмена (текст и картинки)" target:nil action:NULL];
+	_autoRepair = [NSButton checkboxWithTitle:@"Чинить xrdp на сервере само (по SSH, нужна настройка sudo из README)" target:nil action:NULL];
+	_autoRepair.toolTip = @"Если SSH работает, а рабочий стол не открывается, Дальний проверит xrdp и сам перезапустит xrdp и xrdp-sesman командой sudo -n. Без галочки — по кнопке «Починить xrdp и переподключиться».";
 	_sshEnabled = [NSButton checkboxWithTitle:@"Входить через SSH-туннель (так безопаснее)" target:self
 	                                   action:@selector(sshToggled:)];
 	_sshHost = [self input];
@@ -168,6 +171,7 @@
 		_bppWarning,
 		_mapCommand,
 		_reconnect,
+		_autoRepair,
 		_clipboard,
 		hint,
 		_sshEnabled,
@@ -255,6 +259,7 @@
 	_height.stringValue = [NSString stringWithFormat:@"%ld", (long)_server.height];
 	_mapCommand.state = _server.mapCommandToControl ? NSControlStateValueOn : NSControlStateValueOff;
 	_reconnect.state = _server.autoReconnect ? NSControlStateValueOn : NSControlStateValueOff;
+	_autoRepair.state = _server.autoRepairXrdp ? NSControlStateValueOn : NSControlStateValueOff;
 	_clipboard.state = _server.shareClipboard ? NSControlStateValueOn : NSControlStateValueOff;
 	_sshEnabled.state = _server.sshEnabled ? NSControlStateValueOn : NSControlStateValueOff;
 	_sshHost.stringValue = _server.sshHost ?: @"";
@@ -654,6 +659,7 @@
 	}
 	_server.mapCommandToControl = _mapCommand.state == NSControlStateValueOn;
 	_server.autoReconnect = _reconnect.state == NSControlStateValueOn;
+	_server.autoRepairXrdp = _autoRepair.state == NSControlStateValueOn;
 	_server.shareClipboard = _clipboard.state == NSControlStateValueOn;
 	_server.sshEnabled = _sshEnabled.state == NSControlStateValueOn;
 	NSString* sshHost = [[self committedString:_sshHost]

@@ -382,11 +382,41 @@ static NSString* SSHFailureMessage(NSString* stderrText, int exitCode, NSString*
 	return YES;
 }
 
+// $TMPDIR/dalny: every key, password and generated key file lives here for as long as it is needed.
++ (NSString*)privateRoot
+{
+	return [NSTemporaryDirectory() stringByAppendingPathComponent:@"dalny"];
+}
+
+// A fresh 0700 folder inside the private root.
++ (NSString*)makePrivateDirectory
+{
+	NSString* root = [self privateRoot];
+	NSFileManager* files = [NSFileManager defaultManager];
+	[files createDirectoryAtPath:root
+	    withIntermediateDirectories:YES
+	                     attributes:@{NSFilePosixPermissions : @0700}
+	                          error:NULL];
+	chmod(root.fileSystemRepresentation, 0700);
+	return [root stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+}
+
++ (void)removeLeftoverFiles
+{
+	NSString* root = [self privateRoot];
+	NSFileManager* files = [NSFileManager defaultManager];
+	NSArray<NSString*>* names = [files contentsOfDirectoryAtPath:root error:NULL];
+	for (NSString* name in names)
+		[files removeItemAtPath:[root stringByAppendingPathComponent:name] error:NULL];
+	if (names.count > 0)
+		NSLog(@"Dalny: removed %lu leftover temporary folder(s)", (unsigned long)names.count);
+}
+
 + (BOOL)generateEd25519PublicKey:(NSString**)publicKey
                       privateKey:(NSString**)privateKey
                            error:(NSError**)error
 {
-	NSString* directory = [NSTemporaryDirectory() stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+	NSString* directory = [SSHClient makePrivateDirectory];
 	[[NSFileManager defaultManager] createDirectoryAtPath:directory
 	                          withIntermediateDirectories:YES
 	                                           attributes:@{NSFilePosixPermissions : @0700}
@@ -503,7 +533,7 @@ static NSString* SSHFailureMessage(NSString* stderrText, int exitCode, NSString*
 
 - (BOOL)writeSecret:(NSString*)secret error:(NSError**)error
 {
-	NSString* directory = [NSTemporaryDirectory() stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+	NSString* directory = [SSHClient makePrivateDirectory];
 	[[NSFileManager defaultManager] createDirectoryAtPath:directory
 	                          withIntermediateDirectories:YES
 	                                           attributes:@{NSFilePosixPermissions : @0700}
@@ -520,7 +550,7 @@ static NSString* SSHFailureMessage(NSString* stderrText, int exitCode, NSString*
 
 - (BOOL)writeKey:(NSString*)pem error:(NSError**)error
 {
-	NSString* directory = [NSTemporaryDirectory() stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+	NSString* directory = [SSHClient makePrivateDirectory];
 	[[NSFileManager defaultManager] createDirectoryAtPath:directory
 	                          withIntermediateDirectories:YES
 	                                           attributes:@{NSFilePosixPermissions : @0700}

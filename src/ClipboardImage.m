@@ -131,7 +131,8 @@ static void put_le16(uint8_t* p, uint16_t v)
 			*reason = [NSString stringWithFormat:@"Файл «%@» больше 100 МБ, через буфер не передаю.", url.lastPathComponent];
 		return nil;
 	}
-	NSBitmapImageRep* rep = [NSBitmapImageRep imageRepWithContentsOfFile:url.path];
+	NSImageRep* any = [NSBitmapImageRep imageRepWithContentsOfFile:url.path];
+	NSBitmapImageRep* rep = [any isKindOfClass:[NSBitmapImageRep class]] ? (NSBitmapImageRep*)any : nil;
 	if (!rep.CGImage)
 	{
 		if (reason)

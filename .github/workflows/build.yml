@@ -38,6 +38,8 @@ jobs:
       - name: Build app
         env:
           DALNY_UNIVERSAL: ${{ (github.event_name != 'workflow_dispatch' || inputs.universal) && '1' || '0' }}
+          DALNY_SIGN_P12: ${{ secrets.DALNY_SIGN_P12 }}
+          DALNY_SIGN_P12_PASSWORD: ${{ secrets.DALNY_SIGN_P12_PASSWORD }}
         run: bash scripts/build-macos.sh
 
       - name: Upload Dalny.app
@@ -76,6 +78,10 @@ jobs:
           ditto -x -k Dalny-macos.zip .
           APP=Dalny.app
           codesign --verify --deep --strict --verbose=2 "$APP"
+          # Releases must carry the one certificate the Keychain already trusts.
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            codesign --verify --deep --strict -R='certificate leaf = H"7B3BAE890F8ADC382CEF9626BE8FF0423FC5E828"' "$APP"
+          fi
           for bin in "$APP"/Contents/MacOS/*; do
             lipo "$bin" -verify_arch arm64 x86_64
           done

@@ -401,15 +401,74 @@ while IFS= read -r file; do
 done < <(find "$APP/Contents/MacOS" "$FRAME" -type f)
 
 echo "Signing"
+# Every release is signed with the same self-signed certificate "Dalny Code Signing"
+# (secrets DALNY_SIGN_P12, base64 of the .p12, and DALNY_SIGN_P12_PASSWORD). The
+# Keychain remembers which program may read a password by its designated requirement;
+# with one certificate it stays the same from build to build, so macOS no longer asks
+# for Keychain access after every update. Without the secrets (forks, local builds)
+# the app is signed ad hoc. Tag builds refuse to go without them.
+# SHA-1 of resources/signing/dalny-codesign.pem. A different certificate would change
+# the designated requirement and bring the Keychain prompt back, so the build refuses it.
+DALNY_SIGN_SHA1="7B3BAE890F8ADC382CEF9626BE8FF0423FC5E828"
+SIGN_ID="-"
+SIGN_KEYCHAIN=""
+cleanup_sign_keychain() {
+	if [[ -n "$SIGN_KEYCHAIN" ]]; then
+		security delete-keychain "$SIGN_KEYCHAIN" 2>/dev/null || true
+	fi
+}
+trap cleanup_sign_keychain EXIT
+if [[ -n "${DALNY_SIGN_P12:-}" ]]; then
+	SIGN_DIR="$(mktemp -d)"
+	SIGN_KEYCHAIN="$SIGN_DIR/dalny-sign.keychain-db"
+	SIGN_KEYCHAIN_PASS="$(openssl rand -hex 24)"
+	printf '%s' "$DALNY_SIGN_P12" | base64 --decode >"$SIGN_DIR/sign.p12"
+	security create-keychain -p "$SIGN_KEYCHAIN_PASS" "$SIGN_KEYCHAIN"
+	security set-keychain-settings -lut 3600 "$SIGN_KEYCHAIN"
+	security unlock-keychain -p "$SIGN_KEYCHAIN_PASS" "$SIGN_KEYCHAIN"
+	security import "$SIGN_DIR/sign.p12" -k "$SIGN_KEYCHAIN" -P "${DALNY_SIGN_P12_PASSWORD:-}" \
+		-T /usr/bin/codesign >/dev/null
+	rm -f "$SIGN_DIR/sign.p12"
+	security set-key-partition-list -S apple-tool:,apple: -s -k "$SIGN_KEYCHAIN_PASS" "$SIGN_KEYCHAIN" >/dev/null
+	# codesign looks for the identity in the search list.
+	existing=()
+	while IFS= read -r kc; do
+		kc="${kc#"${kc%%[![:space:]]*}"}"
+		kc="${kc%\"}"
+		existing+=("${kc#\"}")
+	done < <(security list-keychains -d user)
+	security list-keychains -d user -s "$SIGN_KEYCHAIN" "${existing[@]}"
+	SIGN_ID="$(security find-certificate -c "Dalny Code Signing" -Z "$SIGN_KEYCHAIN" |
+		awk '/SHA-1 hash:/ {print $3; exit}')"
+	if [[ "$SIGN_ID" != "$DALNY_SIGN_SHA1" ]]; then
+		echo "DALNY_SIGN_P12 holds certificate \"$SIGN_ID\", expected $DALNY_SIGN_SHA1" >&2
+		exit 1
+	fi
+	echo "Signing with Dalny Code Signing ($SIGN_ID)"
+elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+	echo "Release builds need DALNY_SIGN_P12: an ad hoc release would make macOS ask for Keychain access again" >&2
+	exit 1
+else
+	echo "DALNY_SIGN_P12 is not set: signing ad hoc"
+fi
+SIGN_ARGS=(--force --sign "$SIGN_ID")
+if [[ -n "$SIGN_KEYCHAIN" ]]; then
+	SIGN_ARGS+=(--keychain "$SIGN_KEYCHAIN")
+fi
 # Sign libraries, then the helper, then the bundle. Signing the main
 # executable on its own and leaving DalnyAskpass out of that seal makes
 # `codesign --verify` report the helper as unsigned.
 while IFS= read -r file; do
-	codesign --force --sign - "$file"
+	codesign "${SIGN_ARGS[@]}" "$file"
 done < <(find "$FRAME" -type f \( -name '*.dylib' -o -name '*.so' \))
-codesign --force --sign - "$APP/Contents/MacOS/DalnyAskpass"
-codesign --force --deep --sign - "$APP"
+codesign "${SIGN_ARGS[@]}" "$APP/Contents/MacOS/DalnyAskpass"
+codesign "${SIGN_ARGS[@]}" --deep "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
+codesign --display --requirements - "$APP" 2>&1 | sed -n '/designated/p'
+if [[ "$SIGN_ID" != "-" ]]; then
+	SIGN_INFO="$(codesign --display --verbose=2 "$APP" 2>&1)"
+	grep -qx 'Authority=Dalny Code Signing' <<<"$SIGN_INFO"
+fi
 
 DALNY_UNIVERSAL="$UNIVERSAL" bash "$ROOT/scripts/verify-bundle.sh" "$APP"
 (

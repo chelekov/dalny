@@ -24,6 +24,8 @@
 #include <winpr/string.h>
 
 #include <dlfcn.h>
+#import <Foundation/Foundation.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
@@ -244,6 +246,67 @@ static DWORD verify_certificate(freerdp* instance, const char* fingerprint)
 	log_line(session, changed ? "Сохранён новый отпечаток сертификата."
 	                          : "Отпечаток сертификата сохранён.");
 	return 1;
+}
+
+/* ExternalCertificateManagement: FreeRDP hands over the PEM chain and stores nothing itself.
+ * The fingerprint is SHA-256 of the first certificate, the same value VerifyCertificateEx got. */
+static int pem_first_certificate_der(const BYTE* data, size_t length, unsigned char** der, size_t* derLength)
+{
+	static const char begin[] = "-----BEGIN CERTIFICATE-----";
+	static const char end[] = "-----END CERTIFICATE-----";
+	NSData* pem = [NSData dataWithBytes:data length:length];
+	NSString* text = [[NSString alloc] initWithData:pem encoding:NSASCIIStringEncoding];
+	if (!text)
+		return 0;
+	NSRange b = [text rangeOfString:@(begin)];
+	if (b.location == NSNotFound)
+		return 0;
+	NSRange search = NSMakeRange(NSMaxRange(b), text.length - NSMaxRange(b));
+	NSRange e = [text rangeOfString:@(end) options:0 range:search];
+	if (e.location == NSNotFound)
+		return 0;
+	NSString* body = [text substringWithRange:NSMakeRange(NSMaxRange(b), e.location - NSMaxRange(b))];
+	NSData* decoded = [[NSData alloc] initWithBase64EncodedString:body
+	                                                    options:NSDataBase64DecodingIgnoreUnknownCharacters];
+	if (decoded.length == 0)
+		return 0;
+	*derLength = decoded.length;
+	*der = (unsigned char*)malloc(decoded.length);
+	if (!*der)
+		return 0;
+	memcpy(*der, decoded.bytes, decoded.length);
+	return 1;
+}
+
+static int verify_x509(freerdp* instance, const BYTE* data, size_t length, const char* hostname,
+                       UINT16 port, DWORD flags)
+{
+	(void)hostname;
+	(void)port;
+	(void)flags;
+	char fingerprint[3 * CC_SHA256_DIGEST_LENGTH + 1] = {0};
+	unsigned char* der = nullptr;
+	size_t derLength = 0;
+	if (data && length > 0 && pem_first_certificate_der(data, length, &der, &derLength))
+	{
+		unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+		CC_SHA256(der, (CC_LONG)derLength, digest);
+		for (unsigned int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
+			snprintf(fingerprint + 3 * i, 4, i ? ":%02x" : "%02x", digest[i]);
+	}
+	free(der);
+	if (!fingerprint[0])
+	{
+		RDPSession* session = session_from(instance ? instance->context : nullptr);
+		if (session)
+		{
+			session->certRejected = 1;
+			log_line(session, "Не удалось прочитать сертификат сервера.");
+		}
+		return 0;
+	}
+	/* 2: accepted for this session only; the fingerprint is pinned by Dalny itself. */
+	return verify_certificate(instance, fingerprint) == 1 ? 2 : 0;
 }
 
 static DWORD verify_cert_ex(freerdp* instance, const char* host, UINT16 port, const char* commonName,
@@ -763,6 +826,10 @@ static void apply_graphics(rdpSettings* settings, const RDPParams* params)
 	freerdp_settings_set_bool(settings, FreeRDP_CompressionEnabled, TRUE);
 	freerdp_settings_set_uint32(settings, FreeRDP_CompressionLevel, PACKET_COMPR_TYPE_RDP61);
 	freerdp_settings_set_bool(settings, FreeRDP_BitmapCacheEnabled, TRUE);
+	/* xrdp sends Cache Glyph orders without announcing glyph support. Without this FreeRDP drops
+	 * the connection right after login ("SERVER BUG: The support for this feature was not
+	 * announced! Use /relax-order-checks to ignore"). */
+	freerdp_settings_set_bool(settings, FreeRDP_AllowUnanouncedOrdersFromServer, TRUE);
 	freerdp_settings_set_bool(settings, FreeRDP_BitmapCompressionDisabled, FALSE);
 
 	freerdp_settings_set_bool(settings, FreeRDP_DisableWallpaper, profile != 2);
@@ -796,6 +863,10 @@ static void apply_graphics(rdpSettings* settings, const RDPParams* params)
 	freerdp_settings_set_bool(settings, FreeRDP_AudioPlayback, FALSE);
 	freerdp_settings_set_uint32(settings, FreeRDP_TcpConnectTimeout, 15000);
 	freerdp_settings_set_bool(settings, FreeRDP_IgnoreCertificate, FALSE);
+	/* Dalny checks the certificate itself by its pinned fingerprint (VerifyX509Certificate).
+	 * FreeRDP's own store keys certificates by host:port, and the SSH tunnel uses a new local
+	 * port every time, so it printed "host key changed" warnings and left a .pem per port. */
+	freerdp_settings_set_bool(settings, FreeRDP_ExternalCertificateManagement, TRUE);
 	freerdp_settings_set_bool(settings, FreeRDP_Authentication, TRUE);
 	freerdp_settings_set_bool(settings, FreeRDP_TlsSecurity, TRUE);
 	freerdp_settings_set_bool(settings, FreeRDP_NlaSecurity, TRUE);
@@ -881,6 +952,7 @@ static BOOL client_new(freerdp* instance, rdpContext* context)
 	instance->AuthenticateEx = authenticate_ex;
 	instance->VerifyCertificateEx = verify_cert_ex;
 	instance->VerifyChangedCertificateEx = verify_changed_cert_ex;
+	instance->VerifyX509Certificate = verify_x509;
 	instance->LogonErrorInfo = logon_error_info;
 	return TRUE;
 }

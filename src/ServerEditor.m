@@ -376,8 +376,12 @@
 	}
 	_server.sshPublicKey = publicKey;
 	_publicKey.stringValue = publicKey;
-	[_sshAuth selectItemAtIndex:1];
-	[self showError:@"Ключ создан и спрятан в Связке ключей. Нажмите «Установить ключ на сервер». Пока ключ не установлен, SSH входит тем же паролем."];
+	/* The new private key is in the Keychain, so key login can work as soon as the public key is on
+	 * the server. Switching to «Пароль» here silently saved password login for people who put the
+	 * public key on the server by hand, and the key was never offered. */
+	[_sshAuth selectItemAtIndex:0];
+	[DalnyLog append:@"Создан новый ключ SSH, вход SSH переключён на «Ключ»."];
+	[self showError:@"Ключ создан и спрятан в Связке ключей. Вход SSH переключён на «Ключ». Нажмите «Установить ключ на сервер» или добавьте открытый ключ на сервер сами, затем сохраните карточку."];
 }
 
 - (void)copyKey:(id)sender

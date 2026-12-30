@@ -10,6 +10,10 @@ NS_ASSUME_NONNULL_BEGIN
 /* Deletes key and password files a crashed or killed copy left in $TMPDIR/dalny. Call once at launch,
  * before any session starts. */
 + (void)removeLeftoverFiles;
+/* nil when the private key derives the given public key; otherwise a short Russian explanation
+ * for the journal (never contains key material). */
++ (nullable NSString*)privateKey:(NSString*)privateKey matchesPublicKey:(NSString*)publicKey;
+
 + (BOOL)generateEd25519PublicKey:(NSString* _Nullable* _Nullable)publicKey
                       privateKey:(NSString* _Nullable* _Nullable)privateKey
                            error:(NSError* _Nullable* _Nullable)error;

@@ -453,6 +453,49 @@ static NSString* SSHFailureMessage(NSString* stderrText, int exitCode, NSString*
 	return YES;
 }
 
+
++ (NSString*)privateKey:(NSString*)privateKey matchesPublicKey:(NSString*)publicKey
+{
+	if (privateKey.length == 0)
+		return @"В Связке ключей нет секретного ключа SSH для этого сервера.";
+	if ([privateKey rangeOfString:@"PRIVATE KEY-----"].location == NSNotFound)
+		return @"В Связке ключей вместо секретного ключа SSH лежит что-то другое. Создайте ключ заново.";
+	NSString* directory = [SSHClient makePrivateDirectory];
+	[[NSFileManager defaultManager] createDirectoryAtPath:directory
+	                          withIntermediateDirectories:YES
+	                                           attributes:@{NSFilePosixPermissions : @0700}
+	                                                error:NULL];
+	NSString* keyPath = [directory stringByAppendingPathComponent:@"id_ed25519"];
+	NSString* text = privateKey;
+	if (![text hasSuffix:@"\n"])
+		text = [text stringByAppendingString:@"\n"];
+	[text writeToFile:keyPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+	chmod(keyPath.fileSystemRepresentation, 0600);
+	BOOL timedOut = NO;
+	NSString* derived = [self runTool:@"/usr/bin/ssh-keygen"
+	                       arguments:@[ @"-y", @"-f", keyPath ]
+	                           stdin:nil
+	                        timedOut:&timedOut
+	                           error:NULL];
+	[[NSFileManager defaultManager] removeItemAtPath:directory error:NULL];
+	NSArray* derivedParts = [derived componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+	NSMutableArray* clean = [NSMutableArray array];
+	for (NSString* part in derivedParts)
+		if (part.length)
+			[clean addObject:part];
+	if (clean.count < 2)
+		return @"ssh не смог прочитать секретный ключ SSH из Связки ключей. Создайте ключ заново.";
+	NSArray* savedParts = [publicKey componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+	NSMutableArray* saved = [NSMutableArray array];
+	for (NSString* part in savedParts)
+		if (part.length)
+			[saved addObject:part];
+	if (saved.count >= 2 && ![saved[1] isEqualToString:clean[1]])
+		return @"Секретный ключ в Связке ключей не соответствует открытому ключу в карточке сервера. "
+		       @"Создайте ключ заново и добавьте новый открытый ключ на сервер.";
+	return nil;
+}
+
 + (BOOL)validPublicKey:(NSString*)publicKey
 {
 	if (publicKey.length == 0 || [publicKey containsString:@"'"] || [publicKey containsString:@"\n"])
@@ -523,8 +566,11 @@ static NSString* SSHFailureMessage(NSString* stderrText, int exitCode, NSString*
 		kill(-_pid, SIGTERM);
 		usleep(200000);
 		kill(-_pid, SIGKILL);
+		/* Blocking wait: with WNOHANG the killed ssh was often still running and stayed as a
+		 * zombie until Dalny quit. */
 		int status = 0;
-		waitpid(_pid, &status, WNOHANG);
+		while (waitpid(_pid, &status, 0) < 0 && errno == EINTR)
+			;
 		_pid = 0;
 	}
 	_running = NO;
@@ -557,7 +603,12 @@ static NSString* SSHFailureMessage(NSString* stderrText, int exitCode, NSString*
 	                                                error:NULL];
 	_keyPath = [directory stringByAppendingPathComponent:@"id_ed25519"];
 	NSError* writeError = nil;
-	BOOL ok = [pem writeToFile:_keyPath atomically:YES encoding:NSUTF8StringEncoding error:&writeError];
+	/* ssh refuses a private key whose last line has no line break ("error in libcrypto") and then
+	 * never offers it. Only make sure the file ends with a newline. */
+	NSString* text = [pem stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+	if (![text hasSuffix:@"\n"])
+		text = [text stringByAppendingString:@"\n"];
+	BOOL ok = [text writeToFile:_keyPath atomically:YES encoding:NSUTF8StringEncoding error:&writeError];
 	if (ok)
 		chmod(_keyPath.fileSystemRepresentation, 0600);
 	else if (error)
@@ -641,8 +692,29 @@ static NSString* SSHFailureMessage(NSString* stderrText, int exitCode, NSString*
 		@"-o", SSHQuotedOption(@"UserKnownHostsFile", knownHosts), @"-o", @"GlobalKnownHostsFile=/dev/null", @"-o",
 		@"UpdateHostKeys=no", @"-o", @"ConnectTimeout=12", @"-o", @"ServerAliveInterval=5", @"-o",
 		@"ServerAliveCountMax=2", @"-o", @"TCPKeepAlive=yes", @"-o", @"NumberOfPasswordPrompts=1", @"-o",
-		@"IdentitiesOnly=yes", @"-o", @"IdentityAgent=none"
+		@"IdentitiesOnly=yes", @"-o", @"IdentityAgent=none", @"-v"
 	];
+}
+
+/* ssh -v writes its diagnostics to stderr. Only lines that explain how authentication went are put
+ * into the journal; they name methods, files and key fingerprints, never key contents. */
++ (BOOL)isAuthDiagnostic:(NSString*)line
+{
+	if (![line hasPrefix:@"debug1:"])
+		return YES;
+	static NSArray<NSString*>* markers;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		markers = @[
+			@"identity file", @"Load key", @"no such identity", @"Will attempt key", @"Trying private key",
+			@"Offering public key", @"Server accepts key", @"Authentications that can continue",
+			@"Next authentication method", @"Authentication succeeded", @"Permission denied", @"Skipping ssh-dss"
+		];
+	});
+	for (NSString* marker in markers)
+		if ([line rangeOfString:marker options:NSCaseInsensitiveSearch].location != NSNotFound)
+			return YES;
+	return NO;
 }
 
 - (void)consumeStderr:(int)fd log:(void (^)(NSString*))log
@@ -661,7 +733,7 @@ static NSString* SSHFailureMessage(NSString* stderrText, int exitCode, NSString*
 	for (NSString* line in lines)
 	{
 		NSString* trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-		if (trimmed.length && log)
+		if (trimmed.length && log && [SSHClient isAuthDiagnostic:trimmed])
 			log(trimmed);
 	}
 }

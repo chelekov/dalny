@@ -52,6 +52,11 @@ typedef NS_ENUM(NSInteger, DalnyLinkLevel) {
 	BOOL _immediate;
 	NSString* _pathSignature;
 	NSInteger _generation;
+	BOOL _sshTryKeyInstead;
+	BOOL _sshKeyFallbackTried;
+	BOOL _protocolFailure;
+	NSString* _protocolFailureLine;
+	int _protocolFailures;
 	NSInteger _pasteboardBaseline;
 	NSTimer* _pasteboardTimer;
 	int _remoteWidth;
@@ -956,6 +961,16 @@ static NSString* DalnyMs(double ms)
 	if (line.length == 0)
 		return;
 	[DalnyLog append:line];
+	if ([line hasPrefix:@"FreeRDP ERROR"] &&
+	    ([line containsString:@"SERVER BUG"] || [line containsString:@"order"] ||
+	     [line containsString:@"STATE_RUN_FAILED"] || [line containsString:@"fastpath_recv"] ||
+	     [line containsString:@"update_recv"] || [line containsString:@"pdu"] ||
+	     [line containsString:@"PDU"]))
+	{
+		_protocolFailure = YES;
+		if (!_protocolFailureLine || [line containsString:@"SERVER BUG"])
+			_protocolFailureLine = [line copy];
+	}
 	dispatch_async(dispatch_get_main_queue(), ^{
 		NSDateFormatter* formatter = [NSDateFormatter new];
 		formatter.dateFormat = @"HH:mm:ss";
@@ -1235,10 +1250,29 @@ static NSString* DalnyMs(double ms)
 			NSString* sshPassword = nil;
 			NSError* sshSecretError = nil;
 			BOOL sshPasswordAuth = [_server.sshAuth isEqualToString:@"password"];
+			if (sshPasswordAuth && _sshTryKeyInstead)
+			{
+				/* Password login was rejected, but this server has its own private key: try the key once. */
+				NSError* keyError = nil;
+				NSString* storedKey = [Keychain secretForAccount:_server.sshKeyAccount error:&keyError];
+				if (storedKey.length > 0)
+				{
+					sshPasswordAuth = NO;
+					[self appendLog:@"Сервер SSH не принял пароль, а у сервера есть свой ключ — пробую войти по ключу."];
+				}
+			}
 			if (sshPasswordAuth)
 				sshPassword = [Keychain secretForAccount:_server.sshPasswordAccount error:&sshSecretError];
 			else
 				key = [Keychain secretForAccount:_server.sshKeyAccount error:&sshSecretError];
+			if (!sshPasswordAuth && key.length > 0 && _server.sshPublicKey.length > 0)
+			{
+				NSString* problem = [SSHClient privateKey:key matchesPublicKey:_server.sshPublicKey];
+				if (problem)
+					[self appendLog:problem];
+			}
+			[self appendLog:[NSString stringWithFormat:@"SSH: вход %@, порт %d.", sshPasswordAuth ? @"по паролю" : @"по ключу",
+			                                          (int)_server.sshPort]];
 			if (key.length == 0 && sshPassword.length == 0)
 			{
 				NSString* field = sshPasswordAuth ? @"пароль SSH" : @"секретный ключ SSH";
@@ -1274,6 +1308,25 @@ static NSString* DalnyMs(double ms)
 					break;
 				if (error.code == 4)
 				{
+					if (!sshPasswordAuth && _sshTryKeyInstead)
+					{
+						/* The key fallback was rejected too: back to the password the card asks for. */
+						_sshTryKeyInstead = NO;
+						sshPasswordAuth = YES;
+						[self appendLog:@"Сервер SSH не принял и ключ — снова спрашиваю пароль."];
+					}
+					else if (sshPasswordAuth && !_sshKeyFallbackTried)
+					{
+						NSString* storedKey = [Keychain secretForAccount:_server.sshKeyAccount error:NULL];
+						if (storedKey.length > 0)
+						{
+							_sshKeyFallbackTried = YES;
+							_sshTryKeyInstead = YES;
+							attempt = 0;
+							_immediate = YES;
+							continue;
+						}
+					}
 					if (sshPasswordAuth && [self askCredentialsForSSH:YES])
 					{
 						attempt = 0;
@@ -1390,6 +1443,8 @@ static NSString* DalnyMs(double ms)
 				[self.window toggleFullScreen:nil];
 		});
 		self->_rdpFinished = NO;
+		_protocolFailure = NO;
+		_protocolFailureLine = nil;
 		rdp_session_start(_rdp);
 		NSString* dropReason = nil;
 		int tick = 0;
@@ -1481,6 +1536,25 @@ static NSString* DalnyMs(double ms)
 			attempt = 0;
 			_dropStarted = nil;
 			_shortDrops = 0;
+			_protocolFailures = 0;
+		}
+		else if (hadFrame && !appStopped && !_giveUp && _networkUp && lived < kTakeoverSeconds &&
+		         (_protocolFailure || [_lastReason containsString:@"STATE_RUN_FAILED"]))
+		{
+			/* The client itself dropped the link because it could not parse what the server sent. */
+			_shortDrops = 0;
+			_protocolFailures += 1;
+			NSString* detail = _protocolFailureLine ?: (_lastReason ?: @"ошибка протокола RDP");
+			[self appendLog:[NSString stringWithFormat:@"Соединение оборвалось через %.1f с после входа из-за ошибки протокола RDP, "
+			                                           @"а не потому, что сеанс открыт в другом месте (%d раз подряд). %@",
+			                                           lived, _protocolFailures, detail]];
+			if (_protocolFailures >= kTakeoverDrops)
+			{
+				stopTitle = @"Ошибка протокола RDP";
+				stopMessage = [NSString stringWithFormat:@"Дальний не смог разобрать данные, которые прислал сервер, и соединение оборвалось вскоре после входа. "
+				                                          @"Это не открытый в другом месте сеанс. Само переподключение остановлено. Подробность: %@", detail];
+				break;
+			}
 		}
 		else if (hadFrame && !appStopped && !_giveUp && _networkUp && lived < kTakeoverSeconds)
 		{

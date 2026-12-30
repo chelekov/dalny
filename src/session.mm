@@ -830,6 +830,9 @@ static void apply_graphics(rdpSettings* settings, const RDPParams* params)
 	 * the connection right after login ("SERVER BUG: The support for this feature was not
 	 * announced! Use /relax-order-checks to ignore"). */
 	freerdp_settings_set_bool(settings, FreeRDP_AllowUnanouncedOrdersFromServer, TRUE);
+	/* Announce the glyph cache. Its text (the xrdp login screen, error messages there) comes as glyph
+	 * orders; with glyph support NONE FreeRDP skipped them and the login box showed no letters at all. */
+	freerdp_settings_set_uint32(settings, FreeRDP_GlyphSupportLevel, GLYPH_SUPPORT_FULL);
 	freerdp_settings_set_bool(settings, FreeRDP_BitmapCompressionDisabled, FALSE);
 
 	freerdp_settings_set_bool(settings, FreeRDP_DisableWallpaper, profile != 2);

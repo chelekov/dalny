@@ -12,7 +12,7 @@
 {
 	NSWindow* _window;
 	NSTableView* _table;
-	NSTextField* _empty;
+	NSBox* _emptyCard;
 	NSMutableArray<SessionWindow*>* _sessions;
 	ServerEditor* _editor;
 	NSWindow* _settingsWindow;
@@ -135,9 +135,43 @@
 	scroll.hasVerticalScroller = YES;
 	scroll.translatesAutoresizingMaskIntoConstraints = NO;
 
-	_empty = [NSTextField wrappingLabelWithString:@"Пока нет серверов. Нажмите «Добавить», впишите адрес и пароль. Список пустой специально: здесь ничего не записано заранее."];
-	_empty.translatesAutoresizingMaskIntoConstraints = NO;
-	_empty.alignment = NSTextAlignmentCenter;
+	_emptyCard = [NSBox new];
+	_emptyCard.boxType = NSBoxCustom;
+	_emptyCard.cornerRadius = 10;
+	_emptyCard.borderWidth = 1;
+	_emptyCard.borderColor = NSColor.separatorColor;
+	_emptyCard.fillColor = NSColor.controlBackgroundColor;
+	_emptyCard.contentViewMargins = NSMakeSize(20, 18);
+	_emptyCard.translatesAutoresizingMaskIntoConstraints = NO;
+	NSTextField* emptyText = [NSTextField
+	    wrappingLabelWithString:@"Добавьте сервер: адрес, пользователь и пароль. Остальное «Дальний» настроит сам."];
+	emptyText.alignment = NSTextAlignmentCenter;
+	emptyText.preferredMaxLayoutWidth = 380;
+	NSButton* emptyAdd = [NSButton buttonWithTitle:@"Добавить сервер" target:self action:@selector(addServer:)];
+	emptyAdd.bezelStyle = NSBezelStyleRounded;
+	NSStackView* emptyStack = [NSStackView stackViewWithViews:@[ emptyText, emptyAdd ]];
+	emptyStack.orientation = NSUserInterfaceLayoutOrientationVertical;
+	emptyStack.alignment = NSLayoutAttributeCenterX;
+	emptyStack.spacing = 12;
+	emptyStack.translatesAutoresizingMaskIntoConstraints = NO;
+	[_emptyCard.contentView addSubview:emptyStack];
+	[NSLayoutConstraint activateConstraints:@[
+		[emptyStack.leadingAnchor constraintEqualToAnchor:_emptyCard.contentView.leadingAnchor],
+		[emptyStack.trailingAnchor constraintEqualToAnchor:_emptyCard.contentView.trailingAnchor],
+		[emptyStack.topAnchor constraintEqualToAnchor:_emptyCard.contentView.topAnchor],
+		[emptyStack.bottomAnchor constraintEqualToAnchor:_emptyCard.contentView.bottomAnchor]
+	]];
+
+	NSString* bundlePath = [NSBundle mainBundle].bundlePath ?: @"";
+	NSString* userApps = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications/"];
+	BOOL outsideApps = ![bundlePath hasPrefix:@"/Applications/"] && ![bundlePath hasPrefix:userApps];
+	NSTextField* moveHint = nil;
+	if (outsideApps)
+	{
+		moveHint = [NSTextField wrappingLabelWithString:@"Перетащите «Дальний» в Программы, чтобы работали обновления."];
+		moveHint.textColor = NSColor.systemOrangeColor;
+		moveHint.translatesAutoresizingMaskIntoConstraints = NO;
+	}
 
 	NSButton* add = [NSButton buttonWithTitle:@"Добавить" target:self action:@selector(addServer:)];
 	NSButton* edit = [NSButton buttonWithTitle:@"Изменить" target:self action:@selector(editServer:)];
@@ -151,27 +185,42 @@
 	buttons.translatesAutoresizingMaskIntoConstraints = NO;
 
 	NSView* content = _window.contentView;
+	if (moveHint)
+		[content addSubview:moveHint];
 	[content addSubview:scroll];
-	[content addSubview:_empty];
+	[content addSubview:_emptyCard];
 	[content addSubview:buttons];
-	[NSLayoutConstraint activateConstraints:@[
+	NSMutableArray<NSLayoutConstraint*>* constraints = [NSMutableArray arrayWithArray:@[
 		[buttons.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
 		[buttons.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-12],
 		[scroll.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
 		[scroll.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
-		[scroll.topAnchor constraintEqualToAnchor:content.topAnchor constant:12],
 		[scroll.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-12],
-		[_empty.centerXAnchor constraintEqualToAnchor:scroll.centerXAnchor],
-		[_empty.centerYAnchor constraintEqualToAnchor:scroll.centerYAnchor],
-		[_empty.widthAnchor constraintLessThanOrEqualToAnchor:scroll.widthAnchor constant:-40]
+		[_emptyCard.centerXAnchor constraintEqualToAnchor:scroll.centerXAnchor],
+		[_emptyCard.centerYAnchor constraintEqualToAnchor:scroll.centerYAnchor],
+		[_emptyCard.widthAnchor constraintLessThanOrEqualToAnchor:scroll.widthAnchor constant:-40]
 	]];
+	if (moveHint)
+	{
+		[constraints addObjectsFromArray:@[
+			[moveHint.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:12],
+			[moveHint.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-12],
+			[moveHint.topAnchor constraintEqualToAnchor:content.topAnchor constant:10],
+			[scroll.topAnchor constraintEqualToAnchor:moveHint.bottomAnchor constant:8]
+		]];
+	}
+	else
+	{
+		[constraints addObject:[scroll.topAnchor constraintEqualToAnchor:content.topAnchor constant:12]];
+	}
+	[NSLayoutConstraint activateConstraints:constraints];
 	[_window makeKeyAndOrderFront:nil];
 }
 
 - (void)reload
 {
 	[_table reloadData];
-	_empty.hidden = [ServerStore sharedStore].servers.count > 0;
+	_emptyCard.hidden = [ServerStore sharedStore].servers.count > 0;
 }
 
 - (DalnyServer*)selectedServer

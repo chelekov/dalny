@@ -167,4 +167,11 @@ if ! grep -q 'confirmLaunch' src/AppDelegate.m || ! grep -q 'Dalny.app.old\|dest
 	exit 1
 fi
 
+if command -v cc >/dev/null 2>&1; then
+	TEST_BIN="$(mktemp)"
+	cc -std=c11 -Wall -Wextra -Werror src/Fingerprint.c tests/test_fingerprint.c -o "$TEST_BIN"
+	"$TEST_BIN"
+	rm -f "$TEST_BIN"
+fi
+
 echo "tree ok"

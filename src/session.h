@@ -40,6 +40,7 @@ typedef struct RDPHandlers
 	/* Server copied a picture. dib is CF_DIB or CF_DIBV5 data (header plus pixels, no file header). */
 	void (*clipboard_image)(void* ctx, const uint8_t* dib, size_t length, int isV5);
 	int (*ask_certificate)(void* ctx, const char* fingerprint, int changed);
+	void (*certificate_migrated)(void* ctx, const char* fullFingerprint);
 	void (*disconnected)(void* ctx, int fatal, const char* reason);
 	/* Link quality, from the session thread. rttMs >= 0: a probe was answered after rttMs.
 	   rttMs < 0: no answer for stalledMs so far. proven: the server has answered probes in this

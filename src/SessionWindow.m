@@ -123,6 +123,7 @@ static void resize_thunk(void* ctx, int width, int height);
 static void clipboard_thunk(void* ctx, const char* utf8);
 static void clipboard_image_thunk(void* ctx, const uint8_t* dib, size_t length, int isV5);
 static int cert_thunk(void* ctx, const char* fingerprint, int changed);
+static void cert_migrated_thunk(void* ctx, const char* fingerprint);
 static void disconnect_thunk(void* ctx, int fatal, const char* reason);
 static void link_thunk(void* ctx, int rttMs, int stalledMs, int proven);
 
@@ -1003,19 +1004,19 @@ static NSString* DalnyMs(double ms)
 		NSString* detail = changed
 		    ? @"Отпечаток больше не совпадает с сохранённым. Если вы сами не меняли сертификат на сервере, подключаться не стоит."
 		    : @"Сертификат ещё не сохранён. Через туннель имя в нём может быть не 127.0.0.1 — смотрите на отпечаток.";
-		alert.informativeText = [NSString stringWithFormat:@"%@\n\nОтпечаток:\n%@", detail, fingerprint ?: @""];
 		alert.alertStyle = changed ? NSAlertStyleCritical : NSAlertStyleWarning;
 		if (changed)
 		{
-			if (self->_server.certFingerprint.length)
-				alert.informativeText = [alert.informativeText
-				    stringByAppendingFormat:@"\n\nБыл раньше:\n%@", self->_server.certFingerprint];
+			alert.informativeText = [NSString
+			    stringWithFormat:@"%@\n\nБыл раньше:\n%@\n\nНовый отпечаток:\n%@", detail,
+			                     self->_server.certFingerprint ?: @"", fingerprint ?: @""];
 			[alert addButtonWithTitle:@"Отмена"];
 			[alert addButtonWithTitle:@"Заменить сертификат"].keyEquivalent = @"";
 			accepted = [alert runModal] == NSAlertSecondButtonReturn;
 		}
 		else
 		{
+			alert.informativeText = [NSString stringWithFormat:@"%@\n\nОтпечаток:\n%@", detail, fingerprint ?: @""];
 			[alert addButtonWithTitle:@"Доверять"];
 			[alert addButtonWithTitle:@"Отмена"];
 			accepted = [alert runModal] == NSAlertFirstButtonReturn;
@@ -1027,6 +1028,16 @@ static NSString* DalnyMs(double ms)
 		}
 	});
 	return accepted;
+}
+
+- (void)updateMigratedCertificate:(NSString*)fingerprint
+{
+	if (fingerprint.length == 0)
+		return;
+	dispatch_sync(dispatch_get_main_queue(), ^{
+		self->_server.certFingerprint = fingerprint;
+		[[ServerStore sharedStore] save];
+	});
 }
 
 - (BOOL)askHost:(NSString*)fingerprint changed:(BOOL)changed
@@ -1417,6 +1428,7 @@ static NSString* DalnyMs(double ms)
 		handlers.clipboard_text = clipboard_thunk;
 		handlers.clipboard_image = clipboard_image_thunk;
 		handlers.ask_certificate = cert_thunk;
+		handlers.certificate_migrated = cert_migrated_thunk;
 		handlers.disconnected = disconnect_thunk;
 		handlers.link = link_thunk;
 
@@ -2021,6 +2033,11 @@ static void clipboard_image_thunk(void* ctx, const uint8_t* dib, size_t length, 
 static int cert_thunk(void* ctx, const char* fingerprint, int changed)
 {
 	return [window_from(ctx) askCertificate:fingerprint ? @(fingerprint) : @"" changed:changed];
+}
+
+static void cert_migrated_thunk(void* ctx, const char* fingerprint)
+{
+	[window_from(ctx) updateMigratedCertificate:fingerprint ? @(fingerprint) : @""];
 }
 
 static void link_thunk(void* ctx, int rttMs, int stalledMs, int proven)

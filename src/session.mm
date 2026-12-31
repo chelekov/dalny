@@ -1,4 +1,5 @@
 #include "session.h"
+#include "Fingerprint.h"
 
 #include <freerdp/freerdp.h>
 #include <freerdp/client.h>
@@ -181,36 +182,7 @@ static RDPSession* session_from(rdpContext* context)
 	return ((DalnyContext*)context)->session;
 }
 
-static char* normalize_fingerprint(const char* fingerprint)
-{
-	if (!fingerprint)
-		return nullptr;
-	size_t length = strlen(fingerprint);
-	char* out = (char*)calloc(length + 1, 1);
-	if (!out)
-		return nullptr;
-	size_t j = 0;
-	for (size_t i = 0; i < length; i++)
-	{
-		unsigned char c = (unsigned char)fingerprint[i];
-		if (c == ':' || c == ' ' || c == '\t')
-			continue;
-		out[j++] = (char)tolower(c);
-	}
-	return out;
-}
 
-static int fingerprints_match(const char* stored, const char* presented)
-{
-	if (!stored || !stored[0] || !presented || !presented[0])
-		return 0;
-	char* a = normalize_fingerprint(stored);
-	char* b = normalize_fingerprint(presented);
-	int match = (a && b && strcmp(a, b) == 0);
-	free(a);
-	free(b);
-	return match;
-}
 
 static DWORD verify_certificate(freerdp* instance, const char* fingerprint)
 {
@@ -220,9 +192,19 @@ static DWORD verify_certificate(freerdp* instance, const char* fingerprint)
 	if (!fingerprint)
 		fingerprint = "";
 
-	if (fingerprints_match(session->params.trustedFingerprint, fingerprint))
+	if (dalny_fingerprints_match(session->params.trustedFingerprint, fingerprint))
 	{
 		log_line(session, "Сертификат совпал с сохранённым отпечатком.");
+		return 1;
+	}
+
+	if (dalny_fingerprint_should_migrate(session->params.trustedFingerprint, fingerprint))
+	{
+		snprintf(session->params.trustedFingerprint, sizeof(session->params.trustedFingerprint), "%s",
+		         fingerprint);
+		if (session->handlers.certificate_migrated)
+			session->handlers.certificate_migrated(session->handlers.ctx, fingerprint);
+		log_line(session, "Отпечаток обновлён до полного.");
 		return 1;
 	}
 
@@ -284,15 +266,14 @@ static int verify_x509(freerdp* instance, const BYTE* data, size_t length, const
 	(void)hostname;
 	(void)port;
 	(void)flags;
-	char fingerprint[3 * CC_SHA256_DIGEST_LENGTH + 1] = {0};
+	char fingerprint[DALNY_SHA256_FP_BUFSIZE] = {0};
 	unsigned char* der = nullptr;
 	size_t derLength = 0;
 	if (data && length > 0 && pem_first_certificate_der(data, length, &der, &derLength))
 	{
 		unsigned char digest[CC_SHA256_DIGEST_LENGTH];
 		CC_SHA256(der, (CC_LONG)derLength, digest);
-		for (unsigned int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
-			snprintf(fingerprint + 3 * i, 4, i ? ":%02x" : "%02x", digest[i]);
+		dalny_format_sha256_fingerprint(digest, fingerprint);
 	}
 	free(der);
 	if (!fingerprint[0])

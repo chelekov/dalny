@@ -265,6 +265,7 @@ for src in src/*.m; do
 done
 compile clang -std=c11 -Dnullptr=NULL "${COMMON[@]}" "${INC[@]}" -c src/AppleKeyboard.c -o "$OBJDIR/AppleKeyboard.o"
 compile clang -std=c11 -Dnullptr=NULL "${COMMON[@]}" "${INC[@]}" -c src/Scancode.c -o "$OBJDIR/Scancode.o"
+compile clang -std=c11 -Dnullptr=NULL "${COMMON[@]}" "${INC[@]}" -c src/Fingerprint.c -o "$OBJDIR/Fingerprint.o"
 compile clang++ -std=c++17 -fno-objc-arc "${COMMON[@]}" "${INC[@]}" -c src/session.mm -o "$OBJDIR/session.o"
 clang "${COMMON[@]}" -o "$WORK/DalnyAskpass" src/askpass.c
 

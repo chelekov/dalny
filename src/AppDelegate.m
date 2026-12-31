@@ -32,6 +32,7 @@
 	[self reload];
 	/* The window is up: this copy works, the update script may delete the previous one. */
 	[Updater confirmLaunch];
+	[self openRequestedServerFromArguments];
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
 		[Updater checkSilently];
 	});
@@ -277,7 +278,12 @@
 
 - (void)connect:(id)sender
 {
-	DalnyServer* server = [self selectedServer];
+	(void)sender;
+	[self connectServer:[self selectedServer]];
+}
+
+- (void)connectServer:(DalnyServer*)server
+{
 	if (!server)
 		return;
 	/* One window per desktop. xrdp gives a session to the newest connection, so a second window to
@@ -482,6 +488,66 @@
 	alert.informativeText = message;
 	[alert addButtonWithTitle:@"Хорошо"];
 	[alert runModal];
+}
+
+
+- (void)openRequestedServerFromArguments
+{
+	NSArray<NSString*>* args = [NSProcessInfo processInfo].arguments;
+	for (NSUInteger i = 0; i + 1 < args.count; i++)
+	{
+		if ([args[i] isEqualToString:@"--open-server"])
+		{
+			DalnyServer* server = [[ServerStore sharedStore] serverWithIdentifier:args[i + 1]];
+			if (server)
+				[self connectServer:server];
+			break;
+		}
+	}
+}
+
+- (void)application:(NSApplication*)application openURLs:(NSArray<NSURL*>*)urls
+{
+	(void)application;
+	for (NSURL* url in urls)
+	{
+		if (![[url.scheme lowercaseString] isEqualToString:@"dalny"])
+			continue;
+		NSString* action = [url.host lowercaseString];
+		if (![action isEqualToString:@"add"])
+			continue;
+		NSURLComponents* comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+		DalnyServer* server = [DalnyServer newServer];
+		for (NSURLQueryItem* item in comps.queryItems)
+		{
+			NSString* k = item.name.lowercaseString;
+			NSString* v = item.value ?: @"";
+			/* Passwords and secrets in dalny:// links are strictly ignored. */
+			if ([k isEqualToString:@"name"])
+				server.name = v;
+			else if ([k isEqualToString:@"host"])
+				server.host = v;
+			else if ([k isEqualToString:@"user"] || [k isEqualToString:@"username"])
+				server.username = v;
+			else if (([k isEqualToString:@"port"] || [k isEqualToString:@"rdp_port"]) && v.integerValue > 0)
+				server.port = v.integerValue;
+			else if ([k isEqualToString:@"ssh_port"] && v.integerValue > 0)
+				server.sshPort = v.integerValue;
+			else if ([k isEqualToString:@"method"])
+			{
+				NSString* m = v.lowercaseString;
+				if ([m isEqualToString:@"auto"] || [m isEqualToString:@"ssh"] || [m isEqualToString:@"direct"])
+				{
+					server.connectMode = m;
+					server.sshEnabled = ![m isEqualToString:@"direct"];
+				}
+			}
+		}
+		/* Open the editor pre-filled; nothing is saved until the user clicks Save. */
+		[_window makeKeyAndOrderFront:nil];
+		[self openEditor:server];
+		break;
+	}
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication*)sender hasVisibleWindows:(BOOL)flag

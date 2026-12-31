@@ -60,6 +60,7 @@ check_file() {
 
 check_file "$APP/Contents/MacOS/Dalny"
 check_file "$APP/Contents/MacOS/DalnyAskpass"
+check_file "$APP/Contents/MacOS/dalny"
 while IFS= read -r dylib; do
 	check_file "$dylib"
 done < <(find "$APP/Contents/Frameworks" -name '*.dylib' -type f)

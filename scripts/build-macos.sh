@@ -269,6 +269,7 @@ compile clang -std=c11 -Dnullptr=NULL "${COMMON[@]}" "${INC[@]}" -c src/Fingerpr
 compile clang -std=c11 -Dnullptr=NULL "${COMMON[@]}" "${INC[@]}" -c src/NetworkAddress.c -o "$OBJDIR/NetworkAddress.o"
 compile clang++ -std=c++17 -fno-objc-arc "${COMMON[@]}" "${INC[@]}" -c src/session.mm -o "$OBJDIR/session.o"
 clang "${COMMON[@]}" -o "$WORK/DalnyAskpass" src/askpass.c
+clang "${COMMON[@]}" -o "$WORK/dalny" src/dalny-cli.c
 
 LIB_FLAGS=(-lfreerdp-client -lfreerdp -lwinpr)
 if [[ ! -f "$FREERDP/lib/libfreerdp.dylib" ]]; then
@@ -288,6 +289,7 @@ rm -rf "$ROOT/dist"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources"
 cp "$WORK/Dalny" "$APP/Contents/MacOS/Dalny"
 cp "$WORK/DalnyAskpass" "$APP/Contents/MacOS/DalnyAskpass"
+cp "$WORK/dalny" "$APP/Contents/MacOS/dalny"
 cp src/Info.plist "$APP/Contents/Info.plist"
 # App icon: every size 16..1024 (with @2x) from the 1024 source PNG.
 ICONSET="$WORK/AppIcon.iconset"
@@ -325,7 +327,7 @@ fi
 printf '%s\n' "$VERSION" > "$ROOT/dist/version-short.txt"
 printf '%s\n' "$BUILD" > "$ROOT/dist/version-build.txt"
 echo "Version $VERSION ($BUILD)"
-chmod +x "$APP/Contents/MacOS/Dalny" "$APP/Contents/MacOS/DalnyAskpass"
+chmod +x "$APP/Contents/MacOS/Dalny" "$APP/Contents/MacOS/DalnyAskpass" "$APP/Contents/MacOS/dalny"
 
 FRAME="$APP/Contents/Frameworks"
 # Dependencies of every architecture slice. Plain `otool -L` shows only one slice of a
@@ -464,6 +466,7 @@ while IFS= read -r file; do
 	codesign "${SIGN_ARGS[@]}" "$file"
 done < <(find "$FRAME" -type f \( -name '*.dylib' -o -name '*.so' \))
 codesign "${SIGN_ARGS[@]}" "$APP/Contents/MacOS/DalnyAskpass"
+codesign "${SIGN_ARGS[@]}" "$APP/Contents/MacOS/dalny"
 codesign "${SIGN_ARGS[@]}" --deep "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 codesign --display --requirements - "$APP" 2>&1 | sed -n '/designated/p'

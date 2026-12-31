@@ -32,6 +32,65 @@ typedef NS_ENUM(NSInteger, DalnyLinkLevel) {
 	DalnyLinkPoor = 3,
 };
 
+@interface DalnyKeyOnlyHelper : NSObject
+@property(nonatomic, strong) DalnyServer* server;
+@property(nonatomic, strong) NSTextField* keyField;
+@property(nonatomic, strong) NSTextField* feedbackLabel;
+@end
+
+@implementation DalnyKeyOnlyHelper
+- (void)createKey:(id)sender
+{
+	(void)sender;
+	NSError* error = nil;
+	NSString* pub = nil;
+	NSString* priv = nil;
+	if (![SSHClient generateEd25519PublicKey:&pub privateKey:&priv error:&error])
+	{
+		self.feedbackLabel.stringValue = error.localizedDescription ?: @"Не удалось создать ключ.";
+		return;
+	}
+	if (![Keychain setSecret:priv account:self.server.sshKeyAccount error:&error])
+	{
+		self.feedbackLabel.stringValue = error.localizedDescription ?: @"Связка ключей не приняла ключ.";
+		return;
+	}
+	self.server.sshPublicKey = pub ?: @"";
+	[[ServerStore sharedStore] save];
+	self.keyField.stringValue = self.server.sshPublicKey;
+	self.feedbackLabel.stringValue = @"Ключ создан и сохранён в Связке ключей.";
+}
+
+- (void)copyKey:(id)sender
+{
+	(void)sender;
+	if (self.server.sshPublicKey.length == 0)
+	{
+		self.feedbackLabel.stringValue = @"Сначала нажмите «Создать ключ».";
+		return;
+	}
+	NSPasteboard* pb = [NSPasteboard generalPasteboard];
+	[pb clearContents];
+	[pb setString:self.server.sshPublicKey forType:NSPasteboardTypeString];
+	self.feedbackLabel.stringValue = @"Открытый ключ скопирован.";
+}
+
+- (void)copyCommand:(id)sender
+{
+	(void)sender;
+	if (self.server.sshPublicKey.length == 0)
+	{
+		self.feedbackLabel.stringValue = @"Сначала нажмите «Создать ключ».";
+		return;
+	}
+	NSString* cmd = [SSHClient authorizedKeysCommandForPublicKey:self.server.sshPublicKey];
+	NSPasteboard* pb = [NSPasteboard generalPasteboard];
+	[pb clearContents];
+	[pb setString:cmd forType:NSPasteboardTypeString];
+	self.feedbackLabel.stringValue = @"Команда для сервера скопирована.";
+}
+@end
+
 @implementation SessionWindow
 {
 	DalnyServer* _server;
@@ -53,8 +112,6 @@ typedef NS_ENUM(NSInteger, DalnyLinkLevel) {
 	BOOL _immediate;
 	NSString* _pathSignature;
 	NSInteger _generation;
-	BOOL _sshTryKeyInstead;
-	BOOL _sshKeyFallbackTried;
 	BOOL _protocolFailure;
 	NSString* _protocolFailureLine;
 	int _protocolFailures;
@@ -1108,6 +1165,59 @@ static NSString* DalnyMs(double ms)
 
 // Wrong login or password: tell the user and let them type it again. Saves to the Keychain.
 // Returns YES when new credentials were saved and a new attempt makes sense.
+
+- (BOOL)showKeyOnlyDialog
+{
+	[self appendLog:@"Этот сервер принимает вход только по ключу. Пароль в Связке ключей сохранён без изменений."];
+	[self setStatus:@"Этот сервер принимает вход только по ключу."];
+	__block BOOL retry = NO;
+	dispatch_sync(dispatch_get_main_queue(), ^{
+		DalnyKeyOnlyHelper* helper = [DalnyKeyOnlyHelper new];
+		helper.server = self->_server;
+
+		NSAlert* alert = [NSAlert new];
+		alert.messageText = @"Этот сервер принимает вход только по ключу";
+		alert.informativeText =
+		    @"Этот сервер принимает вход только по ключу. Добавьте ключ «Дальнего» на сервер один раз.\n\n"
+		    @"Выполните команду на сервере или отдайте ИИ-агенту, который там работает. Потом нажмите «Подключиться».";
+		alert.alertStyle = NSAlertStyleWarning;
+
+		NSTextField* keyField = [NSTextField textFieldWithString:self->_server.sshPublicKey ?: @""];
+		keyField.editable = NO;
+		keyField.selectable = YES;
+		keyField.placeholderString = @"Ключ ещё не создан — нажмите «Создать ключ»";
+		keyField.lineBreakMode = NSLineBreakByTruncatingMiddle;
+		keyField.translatesAutoresizingMaskIntoConstraints = NO;
+		helper.keyField = keyField;
+
+		NSButton* createBtn = [NSButton buttonWithTitle:@"Создать ключ" target:helper action:@selector(createKey:)];
+		NSButton* copyKeyBtn = [NSButton buttonWithTitle:@"Скопировать ключ" target:helper action:@selector(copyKey:)];
+		NSButton* copyCmdBtn = [NSButton buttonWithTitle:@"Скопировать команду для сервера" target:helper action:@selector(copyCommand:)];
+		NSStackView* row = [NSStackView stackViewWithViews:@[ createBtn, copyKeyBtn, copyCmdBtn ]];
+		row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+		row.spacing = 8;
+
+		NSTextField* feedback = [NSTextField labelWithString:@""];
+		feedback.textColor = NSColor.secondaryLabelColor;
+		feedback.font = [NSFont systemFontOfSize:11];
+		helper.feedbackLabel = feedback;
+
+		NSStackView* box = [NSStackView stackViewWithViews:@[ keyField, row, feedback ]];
+		box.orientation = NSUserInterfaceLayoutOrientationVertical;
+		box.alignment = NSLayoutAttributeLeading;
+		box.spacing = 8;
+		box.frame = NSMakeRect(0, 0, 480, 76);
+		[keyField.widthAnchor constraintEqualToConstant:480].active = YES;
+
+		alert.accessoryView = box;
+		[alert addButtonWithTitle:@"Подключиться"];
+		[alert addButtonWithTitle:@"Отмена"];
+		retry = [alert runModal] == NSAlertFirstButtonReturn;
+		(void)helper;
+	});
+	return retry;
+}
+
 - (BOOL)askCredentialsForSSH:(BOOL)ssh
 {
 	NSString* title = _server.displayTitle;
@@ -1407,6 +1517,9 @@ static NSString* DalnyMs(double ms)
 				shouldStopOuter = YES;
 				break;
 			}
+			/* Server only accepts publickey auth: no point trying SSH password; show key-only dialog. */
+			if (error.code == DalnySSHErrorKeyOnly)
+				break;
 			/* If SSH key was rejected and password is also in candidates, try password next. */
 			if (!sshPasswordAuth && error.code == 4)
 			{
@@ -1427,7 +1540,21 @@ static NSString* DalnyMs(double ms)
 		if (!chosenMethod)
 		{
 			lastReason = lastSSHError.localizedDescription ?: @"Не удалось подключиться.";
-			if (lastSSHError.code == 4)
+			if (lastSSHError.code == DalnySSHErrorKeyOnly)
+			{
+				if ([self showKeyOnlyDialog])
+				{
+					attempt = 0;
+					_immediate = YES;
+					shouldRetryOuter = YES;
+				}
+				else
+				{
+					stopMessage = @"Этот сервер принимает вход только по ключу. Добавьте ключ «Дальнего» на сервер и подключитесь снова.";
+					break;
+				}
+			}
+			else if (lastSSHError.code == 4)
 			{
 				if (lastSSHWasPassword && [self askCredentialsForSSH:YES])
 				{

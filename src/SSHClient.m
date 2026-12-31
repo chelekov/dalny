@@ -46,11 +46,14 @@ static NSString* SSHFailureMessage(NSString* stderrText, int exitCode, NSString*
 	               [text rangeOfString:@"strict checking" options:NSCaseInsensitiveSearch].location != NSNotFound ||
 	               [text rangeOfString:@"known_hosts" options:NSCaseInsensitiveSearch].location != NSNotFound;
 	BOOL denied = [text rangeOfString:@"Permission denied" options:NSCaseInsensitiveSearch].location != NSNotFound;
+	BOOL keyOnly = denied && [SSHClient stderrIndicatesKeyOnly:text];
 	NSString* lead = fallback ?: @"Команда SSH завершилась с ошибкой.";
 	if (hostKey)
 		lead = @"Проверка ключа сервера SSH не прошла. Это не отказ в пароле.";
+	else if (keyOnly)
+		lead = @"Этот сервер принимает вход только по ключу.";
 	else if (denied)
-		lead = @"Сервер SSH не принял пароль.";
+		lead = @"Сервер SSH не принял пароль или ключ.";
 	if (exitCode >= 0 && text.length > 0)
 		return [NSString stringWithFormat:@"%@ (код %d)\n%@", lead, exitCode, text];
 	if (exitCode >= 0)
@@ -87,6 +90,90 @@ static NSString* SSHFailureMessage(NSString* stderrText, int exitCode, NSString*
 {
 	return [[self supportFolder] URLByAppendingPathComponent:@"known_hosts"];
 }
++ (BOOL)stderrIndicatesKeyOnly:(NSString*)stderrText
+{
+	if (stderrText.length == 0)
+		return NO;
+	NSRange range = [stderrText rangeOfString:@"Permission denied (" options:NSCaseInsensitiveSearch];
+	if (range.location == NSNotFound)
+		return NO;
+	NSUInteger start = NSMaxRange(range);
+	NSRange end = [stderrText rangeOfString:@")" options:0 range:NSMakeRange(start, stderrText.length - start)];
+	if (end.location == NSNotFound)
+		return NO;
+	NSString* methods = [[stderrText substringWithRange:NSMakeRange(start, end.location - start)] lowercaseString];
+	BOOL hasKey = [methods containsString:@"publickey"];
+	BOOL hasPassword = [methods containsString:@"password"] || [methods containsString:@"keyboard-interactive"];
+	return hasKey && !hasPassword;
+}
+
++ (NSString*)authorizedKeysCommandForPublicKey:(NSString*)publicKey
+{
+	NSString* clean = [[publicKey stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+	    stringByReplacingOccurrencesOfString:@"'"
+	                              withString:@""];
+	return [NSString stringWithFormat:@"mkdir -p ~/.ssh && chmod 700 ~/.ssh && echo '%@' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys",
+	                                  clean ?: @""];
+}
+
++ (BOOL)testKeyAuthHost:(NSString*)host
+                   port:(int)port
+               username:(NSString*)username
+                 keyPEM:(NSString*)keyPEM
+                  error:(NSError**)error
+{
+	if (!SSHCheckTarget(host, port, username, error))
+		return NO;
+	if (keyPEM.length == 0)
+	{
+		if (error)
+			*error = SSHError(1, @"Ключ SSH не создан.");
+		return NO;
+	}
+	NSString* keyPath = [self writeTempSecret:keyPEM prefix:@"keycheck" error:error];
+	if (!keyPath)
+		return NO;
+	NSArray<NSString*>* args = @[
+		@"-o", @"BatchMode=yes",
+		@"-o", @"ConnectTimeout=5",
+		@"-o", @"StrictHostKeyChecking=yes",
+		@"-o", SSHQuotedOption(@"UserKnownHostsFile", [self knownHostsURL].path),
+		@"-o", @"IdentitiesOnly=yes",
+		@"-i", keyPath,
+		@"-p", [NSString stringWithFormat:@"%d", port],
+		@"--",
+		[NSString stringWithFormat:@"%@@%@", username, host],
+		@"true"
+	];
+	NSTask* task = [NSTask new];
+	task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/ssh"];
+	task.arguments = args;
+	NSPipe* errPipe = [NSPipe pipe];
+	task.standardOutput = [NSPipe pipe];
+	task.standardError = errPipe;
+	NSError* launchError = nil;
+	BOOL launched = [task launchAndReturnError:&launchError];
+	if (!launched)
+	{
+		unlink(keyPath.fileSystemRepresentation);
+		if (error)
+			*error = launchError ?: SSHError(3, @"Не удалось запустить ssh.");
+		return NO;
+	}
+	[task waitUntilExit];
+	NSData* errData = [errPipe.fileHandleForReading readDataToEndOfFile];
+	unlink(keyPath.fileSystemRepresentation);
+	if (task.terminationStatus == 0)
+		return YES;
+	NSString* errText = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding] ?: @"";
+	if (error)
+	{
+		NSInteger code = [self stderrIndicatesKeyOnly:errText] ? DalnySSHErrorKeyOnly : 4;
+		*error = SSHError(code, SSHFailureMessage(errText, task.terminationStatus, @"Ключ SSH не принят сервером."));
+	}
+	return NO;
+}
+
 
 + (NSString*)runTool:(NSString*)path
             arguments:(NSArray<NSString*>*)arguments
@@ -920,7 +1007,7 @@ static NSString* SSHFailureMessage(NSString* stderrText, int exitCode, NSString*
 			/* 4: the server rejected the SSH password or key. The UI asks again. */
 			if (!hostKey &&
 			    [stderrCopy rangeOfString:@"Permission denied" options:NSCaseInsensitiveSearch].location != NSNotFound)
-				code = 4;
+				code = [SSHClient stderrIndicatesKeyOnly:stderrCopy] ? DalnySSHErrorKeyOnly : 4;
 			*error = SSHError(code, SSHFailureMessage(stderrCopy, -1, @"Туннель SSH не открылся."));
 		}
 		return NO;

@@ -2,11 +2,17 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+enum { DalnySSHErrorKeyOnly = 6 };
+
 @interface SSHClient : NSObject
 @property(nonatomic, readonly) int localPort;
 @property(nonatomic, readonly) BOOL running;
 
 + (NSURL*)knownHostsURL;
++ (BOOL)knownHostsContainsHost:(NSString*)host port:(int)port;
++ (BOOL)stderrIndicatesKeyOnly:(NSString*)stderrText;
++ (NSString*)authorizedKeysCommandForPublicKey:(NSString*)publicKey;
++ (BOOL)testKeyAuthHost:(NSString*)host port:(int)port username:(NSString*)username keyPEM:(NSString*)keyPEM error:(NSError* _Nullable* _Nullable)error;
 /* Deletes key and password files a crashed or killed copy left in $TMPDIR/dalny. Call once at launch,
  * before any session starts. */
 + (void)removeLeftoverFiles;

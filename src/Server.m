@@ -1,4 +1,5 @@
 #import "Server.h"
+#import "NetworkAddress.h"
 
 @implementation DalnyServer
 
@@ -19,6 +20,8 @@
 	server.autoReconnect = YES;
 	server.shareClipboard = YES;
 	server.sshEnabled = YES;
+	server.connectMode = @"auto";
+	server.connectMethod = @"";
 	server.sshHost = @"";
 	server.sshPort = 22;
 	server.sshUsername = @"";
@@ -66,8 +69,28 @@
 		server.autoReconnect = [dictionary[@"autoReconnect"] boolValue];
 	if (dictionary[@"shareClipboard"])
 		server.shareClipboard = [dictionary[@"shareClipboard"] boolValue];
-	if (dictionary[@"sshEnabled"])
-		server.sshEnabled = [dictionary[@"sshEnabled"] boolValue];
+	NSString* mode = [server string:dictionary[@"connectMode"] fallback:@""];
+	if ([mode isEqualToString:@"auto"] || [mode isEqualToString:@"ssh"] || [mode isEqualToString:@"direct"])
+	{
+		server.connectMode = mode;
+		server.sshEnabled = ![mode isEqualToString:@"direct"];
+	}
+	else if (dictionary[@"sshEnabled"])
+	{
+		BOOL enabled = [dictionary[@"sshEnabled"] boolValue];
+		server.sshEnabled = enabled;
+		server.connectMode = enabled ? @"ssh" : @"direct";
+	}
+	else
+	{
+		server.connectMode = @"auto";
+		server.sshEnabled = YES;
+	}
+	NSString* method = newIdentity ? @"" : [server string:dictionary[@"connectMethod"] fallback:@""];
+	if ([method isEqualToString:@"direct"] || [method isEqualToString:@"sshKey"] || [method isEqualToString:@"sshPassword"])
+		server.connectMethod = method;
+	else
+		server.connectMethod = @"";
 	if (!newIdentity && dictionary[@"autoRepairXrdp"])
 		server.autoRepairXrdp = [dictionary[@"autoRepairXrdp"] boolValue];
 	server.sshHost = [server string:dictionary[@"sshHost"] fallback:@""];
@@ -103,7 +126,9 @@
 		@"mapCommandToControl" : @(self.mapCommandToControl),
 		@"autoReconnect" : @(self.autoReconnect),
 		@"shareClipboard" : @(self.shareClipboard),
-		@"sshEnabled" : @(self.sshEnabled),
+		@"sshEnabled" : @(!([self.connectMode isEqualToString:@"direct"])),
+		@"connectMode" : self.connectMode ?: @"auto",
+		@"connectMethod" : self.connectMethod ?: @"",
 		@"autoRepairXrdp" : @(self.autoRepairXrdp),
 		@"sshHost" : self.sshHost ?: @"",
 		@"sshPort" : @(self.sshPort),
@@ -124,6 +149,7 @@
 	[copy removeObjectForKey:@"languageSetup"];
 	[copy removeObjectForKey:@"autoRepairXrdp"];
 	[copy removeObjectForKey:@"profileBeforeExtreme"];
+	[copy removeObjectForKey:@"connectMethod"];
 	return @{@"kind" : @"dalny-server", @"version" : @1, @"server" : copy};
 }
 
@@ -239,6 +265,16 @@
 - (NSString*)effectiveSSHHost
 {
 	return self.sshHost.length > 0 ? self.sshHost : (self.host ?: @"");
+}
+
++ (BOOL)isTailscaleHost:(NSString*)host
+{
+	return host.length > 0 && dalny_is_tailscale_host(host.UTF8String) != 0;
+}
+
++ (BOOL)allowsAutoDirectHost:(NSString*)host
+{
+	return host.length > 0 && dalny_allows_auto_direct(host.UTF8String) != 0;
 }
 
 + (BOOL)isSafeHost:(NSString*)host

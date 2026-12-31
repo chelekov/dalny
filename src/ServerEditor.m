@@ -22,7 +22,7 @@
 	NSButton* _reconnect;
 	NSButton* _autoRepair;
 	NSButton* _clipboard;
-	NSButton* _sshEnabled;
+	NSPopUpButton* _connectMode;
 	NSButton* _advancedToggle;
 	NSStackView* _advanced;
 	NSButton* _separateSSH;
@@ -122,8 +122,10 @@
 	_clipboard = [NSButton checkboxWithTitle:@"Общий буфер обмена (текст и картинки)" target:nil action:NULL];
 	_autoRepair = [NSButton checkboxWithTitle:@"Чинить xrdp на сервере само (по SSH, нужна настройка sudo из README)" target:nil action:NULL];
 	_autoRepair.toolTip = @"Если SSH работает, а рабочий стол не открывается, Дальний проверит xrdp и сам перезапустит xrdp и xrdp-sesman командой sudo -n. Без галочки — по кнопке «Починить xrdp и переподключиться».";
-	_sshEnabled = [NSButton checkboxWithTitle:@"Входить через SSH-туннель (так безопаснее)" target:self
-	                                   action:@selector(sshToggled:)];
+	_connectMode = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 220, 24) pullsDown:NO];
+	[_connectMode addItemsWithTitles:@[ @"Автоматически", @"Через SSH-туннель", @"Напрямую" ]];
+	_connectMode.target = self;
+	_connectMode.action = @selector(sshToggled:);
 	_sshHost = [self input];
 	_sshHost.placeholderString = @"тот же адрес, если пусто";
 	_sshPort = [self input];
@@ -174,7 +176,7 @@
 		_autoRepair,
 		_clipboard,
 		hint,
-		_sshEnabled,
+		[self row:@"Способ входа" control:_connectMode],
 		[self row:@"Адрес SSH" control:_sshHost],
 		[self row:@"Порт SSH" control:_sshPort],
 		[self row:@"Пользователь SSH" control:_sshUser],
@@ -261,7 +263,12 @@
 	_reconnect.state = _server.autoReconnect ? NSControlStateValueOn : NSControlStateValueOff;
 	_autoRepair.state = _server.autoRepairXrdp ? NSControlStateValueOn : NSControlStateValueOff;
 	_clipboard.state = _server.shareClipboard ? NSControlStateValueOn : NSControlStateValueOff;
-	_sshEnabled.state = _server.sshEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+	if ([_server.connectMode isEqualToString:@"ssh"])
+		[_connectMode selectItemAtIndex:1];
+	else if ([_server.connectMode isEqualToString:@"direct"])
+		[_connectMode selectItemAtIndex:2];
+	else
+		[_connectMode selectItemAtIndex:0];
 	_sshHost.stringValue = _server.sshHost ?: @"";
 	_sshPort.stringValue = [NSString stringWithFormat:@"%ld", (long)(_server.sshPort ?: 22)];
 	_sshUser.stringValue = _server.sshUsername ?: @"";
@@ -579,7 +586,8 @@
 	    stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 	BOOL separateSSH = _separateSSH.state == NSControlStateValueOn;
 	BOOL useKey = publicKey.length > 0 && _sshAuth.indexOfSelectedItem == 0;
-	BOOL sshOn = _sshEnabled.state == NSControlStateValueOn;
+	NSString* connectMode = _connectMode.indexOfSelectedItem == 1 ? @"ssh" : (_connectMode.indexOfSelectedItem == 2 ? @"direct" : @"auto");
+	BOOL sshOn = ![connectMode isEqualToString:@"direct"];
 	if (!separateSSH)
 		sshPassword = password;
 	NSMutableArray<NSString*>* missing = [NSMutableArray array];
@@ -665,7 +673,10 @@
 	_server.autoReconnect = _reconnect.state == NSControlStateValueOn;
 	_server.autoRepairXrdp = _autoRepair.state == NSControlStateValueOn;
 	_server.shareClipboard = _clipboard.state == NSControlStateValueOn;
-	_server.sshEnabled = _sshEnabled.state == NSControlStateValueOn;
+	if (![_server.connectMode isEqualToString:connectMode])
+		_server.connectMethod = @"";
+	_server.connectMode = connectMode;
+	_server.sshEnabled = sshOn;
 	NSString* sshHost = [[self committedString:_sshHost]
 	    stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 	if (sshHost.length == 0 || [sshHost isEqualToString:host])

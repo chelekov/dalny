@@ -196,7 +196,11 @@
 		return [NSString stringWithFormat:@"%@:%ld", server.host, (long)server.port];
 	if ([column.identifier isEqualToString:@"user"])
 		return server.username;
-	return server.sshEnabled ? @"SSH" : @"напрямую";
+	if ([server.connectMode isEqualToString:@"direct"])
+		return @"напрямую";
+	if ([server.connectMode isEqualToString:@"ssh"])
+		return @"SSH";
+	return @"авто";
 }
 
 - (void)openEditor:(DalnyServer*)server

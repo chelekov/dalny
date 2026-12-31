@@ -17,6 +17,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL autoReconnect;
 @property(nonatomic) BOOL shareClipboard;
 @property(nonatomic) BOOL sshEnabled;
+/* "auto" (default), "ssh", or "direct". */
+@property(nonatomic, copy) NSString* connectMode;
+/* Last method that worked: "", "direct", "sshKey", or "sshPassword". */
+@property(nonatomic, copy) NSString* connectMethod;
 /* Restart xrdp over SSH (sudo -n) by itself when the desktop is down but SSH works. Off by
  * default and never imported: it runs a command as root on the server. */
 @property(nonatomic) BOOL autoRepairXrdp;
@@ -47,6 +51,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSString*)sshPasswordAccount;
 - (NSString*)sshKeyAccount;
 - (NSString*)effectiveSSHHost;
++ (BOOL)isTailscaleHost:(NSString*)host;
++ (BOOL)allowsAutoDirectHost:(NSString*)host;
 - (NSString*)displayTitle;
 /* Safe values for anything that reaches ssh/ssh-keyscan argv: never start with '-',
  * hostnames/IPv4 [A-Za-z0-9.-], IPv6 hex with ':' (optional [..]), users [A-Za-z0-9._-]. */

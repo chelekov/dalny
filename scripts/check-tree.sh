@@ -171,6 +171,8 @@ if command -v cc >/dev/null 2>&1; then
 	TEST_BIN="$(mktemp)"
 	cc -std=c11 -Wall -Wextra -Werror src/Fingerprint.c tests/test_fingerprint.c -o "$TEST_BIN"
 	"$TEST_BIN"
+	cc -std=c11 -Wall -Wextra -Werror src/NetworkAddress.c tests/test_network.c -o "$TEST_BIN"
+	"$TEST_BIN"
 	rm -f "$TEST_BIN"
 fi
 

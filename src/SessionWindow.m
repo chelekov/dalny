@@ -7,6 +7,7 @@
 #import "SSHClient.h"
 #import "ServerDoctor.h"
 #import "ServerStore.h"
+#import "NetworkAddress.h"
 #import <Carbon/Carbon.h>
 #import <Network/Network.h>
 #import <string.h>
@@ -1039,6 +1040,44 @@ static NSString* DalnyMs(double ms)
 		[[ServerStore sharedStore] save];
 	});
 }
+- (void)rememberConnectMethod:(NSString*)method
+{
+	if (method.length == 0 || [self->_server.connectMethod isEqualToString:method])
+		return;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		self->_server.connectMethod = method;
+		[[ServerStore sharedStore] save];
+	});
+}
+
+- (NSArray<NSString*>*)candidateConnectMethodsWithKey:(BOOL)hasKey
+{
+	NSString* mode = _server.connectMode.length ? _server.connectMode : (_server.sshEnabled ? @"ssh" : @"direct");
+	if ([mode isEqualToString:@"direct"])
+		return @[ @"direct" ];
+	NSMutableArray<NSString*>* list = [NSMutableArray array];
+	if ([mode isEqualToString:@"auto"] && [DalnyServer allowsAutoDirectHost:_server.host])
+		[list addObject:@"direct"];
+	if ([mode isEqualToString:@"ssh"] && [_server.sshAuth isEqualToString:@"password"])
+	{
+		[list addObject:@"sshPassword"];
+		if (hasKey)
+			[list addObject:@"sshKey"];
+	}
+	else
+	{
+		if (hasKey)
+			[list addObject:@"sshKey"];
+		[list addObject:@"sshPassword"];
+	}
+	NSString* remembered = _server.connectMethod;
+	if (remembered.length > 0 && [list containsObject:remembered])
+	{
+		[list removeObject:remembered];
+		[list insertObject:remembered atIndex:0];
+	}
+	return list;
+}
 
 - (BOOL)askHost:(NSString*)fingerprint changed:(BOOL)changed
 {
@@ -1254,26 +1293,56 @@ static NSString* DalnyMs(double ms)
 
 		NSString* targetHost = _server.host;
 		int targetPort = (int)_server.port;
-		if (_server.sshEnabled)
+		BOOL usingTunnel = NO;
+		NSString* chosenMethod = nil;
+		NSString* storedKey = [Keychain secretForAccount:_server.sshKeyAccount error:NULL];
+		NSArray<NSString*>* candidates = [self candidateConnectMethodsWithKey:storedKey.length > 0];
+		BOOL explicitDirect = [_server.connectMode isEqualToString:@"direct"];
+		NSError* lastSSHError = nil;
+		BOOL lastSSHWasPassword = NO;
+		BOOL shouldRetryOuter = NO;
+		BOOL shouldStopOuter = NO;
+
+		for (NSString* method in candidates)
 		{
+			if (_cancelled || generation != _generation)
+				break;
+			if ([method isEqualToString:@"direct"])
+			{
+				if (!explicitDirect)
+				{
+					[self setStatus:@"Проверяю прямое подключение…"];
+					if (!dalny_probe_tcp(_server.host.UTF8String, (int)_server.port, 3000))
+					{
+						[self appendLog:[NSString stringWithFormat:@"Прямой порт %@:%ld не ответил за 3 с — пробую через SSH-туннель.",
+						                                           _server.host, (long)_server.port]];
+						continue;
+					}
+					[self appendLog:[NSString stringWithFormat:@"Прямой порт %@:%ld доступен — подключаюсь напрямую.",
+					                                           _server.host, (long)_server.port]];
+				}
+				else if (attempt == 0 && ![DalnyServer allowsAutoDirectHost:_server.host])
+				{
+					[self appendLog:@"Внимание: выбран прямой вход без SSH-туннеля к публичному адресу — рабочий стол защищён только TLS. "
+					                @"Безопаснее выбрать «Автоматически» или «Через SSH-туннель» в настройках сервера."];
+				}
+				[self setStatus:@"Подключаюсь к рабочему столу напрямую…"];
+				usingTunnel = NO;
+				chosenMethod = @"direct";
+				break;
+			}
+
+			BOOL sshPasswordAuth = [method isEqualToString:@"sshPassword"];
 			[self setStatus:@"Поднимаю SSH-туннель…"];
 			NSString* key = nil;
 			NSString* sshPassword = nil;
 			NSError* sshSecretError = nil;
-			BOOL sshPasswordAuth = [_server.sshAuth isEqualToString:@"password"];
-			if (sshPasswordAuth && _sshTryKeyInstead)
-			{
-				/* Password login was rejected, but this server has its own private key: try the key once. */
-				NSError* keyError = nil;
-				NSString* storedKey = [Keychain secretForAccount:_server.sshKeyAccount error:&keyError];
-				if (storedKey.length > 0)
-				{
-					sshPasswordAuth = NO;
-					[self appendLog:@"Сервер SSH не принял пароль, а у сервера есть свой ключ — пробую войти по ключу."];
-				}
-			}
 			if (sshPasswordAuth)
+			{
 				sshPassword = [Keychain secretForAccount:_server.sshPasswordAccount error:&sshSecretError];
+				if (sshPassword.length == 0 && !sshSecretError)
+					sshPassword = password;
+			}
 			else
 				key = [Keychain secretForAccount:_server.sshKeyAccount error:&sshSecretError];
 			if (!sshPasswordAuth && key.length > 0 && _server.sshPublicKey.length > 0)
@@ -1287,11 +1356,15 @@ static NSString* DalnyMs(double ms)
 			if (key.length == 0 && sshPassword.length == 0)
 			{
 				NSString* field = sshPasswordAuth ? @"пароль SSH" : @"секретный ключ SSH";
-				stopMessage = sshSecretError.localizedDescription.length > 0
-				    ? [NSString stringWithFormat:@"Подключение остановлено: нет поля «%@». %@", field,
-				                                 sshSecretError.localizedDescription]
-				    : [NSString stringWithFormat:@"Подключение остановлено: не заполнено — %@.", field];
-				break;
+				lastSSHError = [NSError errorWithDomain:@"app.dalny.ssh"
+				                                   code:1
+				                               userInfo:@{
+					                               NSLocalizedDescriptionKey : sshSecretError.localizedDescription.length > 0
+					                                   ? [NSString stringWithFormat:@"нет поля «%@». %@", field, sshSecretError.localizedDescription]
+					                                   : [NSString stringWithFormat:@"не заполнено — %@.", field]
+				                               }];
+				lastSSHWasPassword = sshPasswordAuth;
+				continue;
 			}
 			NSString* sshHost = _server.effectiveSSHHost;
 			NSString* sshUser = _server.sshUsername.length ? _server.sshUsername : _server.username;
@@ -1311,73 +1384,75 @@ static NSString* DalnyMs(double ms)
 				                         [weakSelf appendLog:line];
 			                         }
 			                       error:&error];
-			if (!up)
+			if (up)
 			{
-				lastReason = error.localizedDescription ?: @"Туннель не открылся.";
-				[self appendLog:lastReason];
-				if (_cancelled)
-					break;
-				if (error.code == 4)
+				usingTunnel = YES;
+				chosenMethod = method;
+				targetHost = @"127.0.0.1";
+				targetPort = _tunnel.localPort;
+				[self rememberConnectMethod:method];
+				[self setStatus:@"Туннель готов. Вхожу на рабочий стол…"];
+				break;
+			}
+			lastSSHError = error;
+			lastSSHWasPassword = sshPasswordAuth;
+			lastReason = error.localizedDescription ?: @"Туннель не открылся.";
+			[self appendLog:lastReason];
+			if (_cancelled)
+				break;
+			/* Host key rejection or invalid config: stop immediately, do not try another method. */
+			if (error.code == 1 || error.code == 2 || error.code == 5)
+			{
+				stopMessage = [NSString stringWithFormat:@"Не удалось: %@", lastReason];
+				shouldStopOuter = YES;
+				break;
+			}
+			/* If SSH key was rejected and password is also in candidates, try password next. */
+			if (!sshPasswordAuth && error.code == 4)
+			{
+				[self appendLog:@"Сервер SSH не принял ключ — пробую следующий способ входа."];
+				continue;
+			}
+			/* Network error: no point trying another SSH method on the same unreachable host. */
+			if (error.code == 3)
+				break;
+		}
+		if (_cancelled || shouldStopOuter)
+			break;
+		if (generation != _generation)
+		{
+			attempt = MAX(attempt, 1);
+			continue;
+		}
+		if (!chosenMethod)
+		{
+			lastReason = lastSSHError.localizedDescription ?: @"Не удалось подключиться.";
+			if (lastSSHError.code == 4)
+			{
+				if (lastSSHWasPassword && [self askCredentialsForSSH:YES])
 				{
-					if (!sshPasswordAuth && _sshTryKeyInstead)
-					{
-						/* The key fallback was rejected too: back to the password the card asks for. */
-						_sshTryKeyInstead = NO;
-						sshPasswordAuth = YES;
-						[self appendLog:@"Сервер SSH не принял и ключ — снова спрашиваю пароль."];
-					}
-					else if (sshPasswordAuth && !_sshKeyFallbackTried)
-					{
-						NSString* storedKey = [Keychain secretForAccount:_server.sshKeyAccount error:NULL];
-						if (storedKey.length > 0)
-						{
-							_sshKeyFallbackTried = YES;
-							_sshTryKeyInstead = YES;
-							attempt = 0;
-							_immediate = YES;
-							continue;
-						}
-					}
-					if (sshPasswordAuth && [self askCredentialsForSSH:YES])
-					{
-						attempt = 0;
-						_immediate = YES;
-						continue;
-					}
-					stopMessage = sshPasswordAuth
+					attempt = 0;
+					_immediate = YES;
+					shouldRetryOuter = YES;
+				}
+				else
+				{
+					stopMessage = lastSSHWasPassword
 					    ? [NSString stringWithFormat:@"Сервер SSH «%@» не принял логин или пароль.", _server.displayTitle]
 					    : [NSString stringWithFormat:@"Сервер SSH «%@» не принял ключ. Проверьте пользователя и ключ в настройках сервера.",
 					                                 _server.displayTitle];
 					break;
 				}
-				if (error.code == 1 || error.code == 2 || error.code == 5)
-				{
-					stopMessage = [NSString stringWithFormat:@"Не удалось: %@", lastReason];
-					break;
-				}
-				if (!_server.autoReconnect && generation == _generation)
-				{
-					stopMessage = [NSString stringWithFormat:@"Не удалось: %@ Само переподключение выключено в настройках сервера.", lastReason];
-					break;
-				}
-				attempt = MAX(attempt + (generation == _generation ? 1 : 0), 1);
-				continue;
 			}
-			if (_cancelled || generation != _generation)
+			if (shouldRetryOuter)
+				continue;
+			if (!_server.autoReconnect && generation == _generation)
 			{
-				attempt = MAX(attempt, 1);
-				continue;
+				stopMessage = [NSString stringWithFormat:@"Не удалось: %@ Само переподключение выключено в настройках сервера.", lastReason];
+				break;
 			}
-			targetHost = @"127.0.0.1";
-			targetPort = _tunnel.localPort;
-			[self setStatus:@"Туннель готов. Вхожу на рабочий стол…"];
-		}
-		else
-		{
-			[self setStatus:@"Подключаюсь к рабочему столу без SSH-туннеля…"];
-			if (attempt == 0)
-				[self appendLog:@"Внимание: SSH-туннель выключен — рабочий стол открыт в интернет напрямую, защищён только TLS. "
-				                @"Безопаснее включить «Входить через SSH-туннель» в настройках сервера."];
+			attempt = MAX(attempt + (generation == _generation ? 1 : 0), 1);
+			continue;
 		}
 
 		RDPParams params;
@@ -1470,7 +1545,7 @@ static NSString* DalnyMs(double ms)
 				{
 					/* Every 5 s: real latency for the poor-link notice. */
 					_pingInFlight = YES;
-					NSString* pingHost = _server.sshEnabled ? _server.effectiveSSHHost : _server.host;
+					NSString* pingHost = usingTunnel ? _server.effectiveSSHHost : _server.host;
 					__weak typeof(self) weakPing = self;
 					dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 						int ms = DalnyPingMs(pingHost);
@@ -1482,7 +1557,7 @@ static NSString* DalnyMs(double ms)
 					});
 				}
 				/* Twice a second: tunnel process, link stall, path-change check. */
-				if (_server.sshEnabled && ![_tunnel checkAlive])
+				if (usingTunnel && ![_tunnel checkAlive])
 					dropReason = @"SSH-туннель оборвался (процесс ssh завершился).";
 				else if (_pathCheckDeadline > 0)
 				{
@@ -1495,7 +1570,7 @@ static NSString* DalnyMs(double ms)
 					else if (CFAbsoluteTimeGetCurrent() > _pathCheckDeadline)
 					{
 						_pathCheckDeadline = 0;
-						if (_server.sshEnabled)
+						if (usingTunnel)
 						{
 							/* ServerAlive had time to notice a dead link; the tunnel is still up. */
 							[self appendLog:@"Сеть изменилась, SSH-туннель жив — переподключение не нужно."];

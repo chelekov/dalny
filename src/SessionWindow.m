@@ -1220,18 +1220,30 @@ static NSString* DalnyMs(double ms)
 
 - (BOOL)askCredentialsForSSH:(BOOL)ssh
 {
+	return [self askCredentialsForSSH:ssh missingOnly:NO];
+}
+
+- (BOOL)askCredentialsForSSH:(BOOL)ssh missingOnly:(BOOL)missingOnly
+{
 	NSString* title = _server.displayTitle;
 	NSString* user = ssh && _server.sshUsername.length ? _server.sshUsername : _server.username;
 	NSString* account = ssh ? _server.sshPasswordAccount : _server.rdpPasswordAccount;
-	NSString* notice = [NSString stringWithFormat:@"Неверный логин или пароль %@для сервера «%@». Проверьте и введите заново.",
-	                                              ssh ? @"SSH " : @"", title];
+	NSString* notice = missingOnly
+	    ? [NSString stringWithFormat:@"Введите пароль %@для сервера «%@».", ssh ? @"SSH " : @"", title]
+	    : [NSString stringWithFormat:@"Неверный логин или пароль %@для сервера «%@». Проверьте и введите заново.",
+	                                 ssh ? @"SSH " : @"", title];
+	NSString* roleHint = ssh
+	    ? [NSString stringWithFormat:@"Пароль SSH для %@@%@, если он отличается.",
+	                                 user.length ? user : @"пользователя", _server.effectiveSSHHost]
+	    : [NSString stringWithFormat:@"Пароль пользователя %@ на сервере %@ — им же вы входите на рабочий стол.",
+	                                 user.length ? user : @"сервера", title];
 	[self appendLog:notice];
 	[self setStatus:notice];
 	__block BOOL saved = NO;
 	dispatch_sync(dispatch_get_main_queue(), ^{
 		NSAlert* alert = [NSAlert new];
 		alert.messageText = notice;
-		alert.informativeText = @"Пароль будет сохранён в Связке ключей.";
+		alert.informativeText = [NSString stringWithFormat:@"%@\nПароль будет сохранён в Связке ключей.", roleHint];
 		alert.alertStyle = NSAlertStyleWarning;
 		NSTextField* userField = [NSTextField textFieldWithString:user ?: @""];
 		userField.placeholderString = @"Пользователь";
@@ -1380,8 +1392,18 @@ static NSString* DalnyMs(double ms)
 		_pathCheckDeadline = 0;
 		NSInteger generation = _generation;
 
+		if (attempt == 0)
+		{
+			[self setStatus:@"Читаю данные из Связки ключей… (macOS может спросить пароль вашего Mac — это не пароль сервера)"];
+			[self appendLog:@"macOS может спросить пароль вашего Mac для доступа к Связке ключей — это не пароль сервера."];
+		}
 		NSError* passwordError = nil;
 		NSString* password = [Keychain secretForAccount:_server.rdpPasswordAccount error:&passwordError] ?: @"";
+		if (password.length == 0 && !passwordError && _server.host.length > 0 && _server.username.length > 0)
+		{
+			if ([self askCredentialsForSSH:NO missingOnly:YES])
+				password = [Keychain secretForAccount:_server.rdpPasswordAccount error:&passwordError] ?: @"";
+		}
 		NSMutableArray<NSString*>* missing = [NSMutableArray array];
 		if (_server.host.length == 0)
 			[missing addObject:@"адрес"];

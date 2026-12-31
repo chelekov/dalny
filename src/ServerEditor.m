@@ -18,6 +18,8 @@
 	NSTextField* _width;
 	NSTextField* _height;
 	NSTextField* _bppWarning;
+	NSTextField* _passwordHint;
+	NSTextField* _sshPasswordHint;
 	NSButton* _mapCommand;
 	NSButton* _reconnect;
 	NSButton* _autoRepair;
@@ -143,6 +145,16 @@
 	_password.placeholderString = @"рабочий стол и SSH";
 	_separateSSH = [NSButton checkboxWithTitle:@"Свой пароль для SSH" target:self action:@selector(separateToggled:)];
 	_advancedToggle = [NSButton checkboxWithTitle:@"Дополнительно" target:self action:@selector(toggleAdvanced:)];
+	_passwordHint = [self label:@""];
+	_passwordHint.textColor = NSColor.secondaryLabelColor;
+	_passwordHint.font = [NSFont systemFontOfSize:11];
+	_passwordHint.maximumNumberOfLines = 2;
+	_passwordHint.preferredMaxLayoutWidth = 460;
+	_sshPasswordHint = [self label:@""];
+	_sshPasswordHint.textColor = NSColor.secondaryLabelColor;
+	_sshPasswordHint.font = [NSFont systemFontOfSize:11];
+	_sshPasswordHint.maximumNumberOfLines = 2;
+	_sshPasswordHint.preferredMaxLayoutWidth = 460;
 	_sshPasswordRow = [self row:@"Пароль SSH" control:_sshPassword];
 
 	NSButton* create = [NSButton buttonWithTitle:@"Создать ключ" target:self action:@selector(createKey:)];
@@ -183,6 +195,7 @@
 		[self row:@"Вход SSH" control:_sshAuth],
 		_separateSSH,
 		_sshPasswordRow,
+		_sshPasswordHint,
 		[self row:@"Открытый ключ" control:_publicKey],
 		keyButtons
 	]];
@@ -197,6 +210,7 @@
 		[self row:@"Адрес" control:_host],
 		[self row:@"Пользователь" control:_username],
 		[self row:@"Пароль" control:_password],
+		_passwordHint,
 		[self row:@"Картинка" control:_graphics],
 		_profileHint,
 		_advancedToggle,
@@ -246,6 +260,7 @@
 	_host.stringValue = _server.host ?: @"";
 	_port.stringValue = [NSString stringWithFormat:@"%ld", (long)_server.port];
 	_username.stringValue = _server.username ?: @"";
+	[DalnyLog append:@"macOS может спросить пароль вашего Mac для доступа к Связке ключей — это не пароль сервера."];
 	NSError* passwordError = nil;
 	_password.stringValue = [Keychain secretForAccount:_server.rdpPasswordAccount error:&passwordError] ?: @"";
 	if (passwordError)
@@ -296,6 +311,8 @@
 {
 	BOOL separate = _separateSSH.state == NSControlStateValueOn;
 	_sshPasswordRow.hidden = !separate;
+	_sshPasswordHint.hidden = !separate;
+	[self refreshPasswordHints];
 	_password.placeholderString = separate ? @"только рабочий стол" : @"рабочий стол и SSH";
 }
 
@@ -304,6 +321,16 @@
 	if ([profile isEqualToString:@"extreme"])
 		return 8;
 	return [profile isEqualToString:@"economy"] ? 16 : 32;
+}
+
+- (void)refreshPasswordHints
+{
+	NSString* user = _username.stringValue.length ? _username.stringValue : (_server.username.length ? _server.username : @"пользователя");
+	NSString* name = _name.stringValue.length ? _name.stringValue : (_host.stringValue.length ? _host.stringValue : (_server.displayTitle ?: @"сервере"));
+	NSString* sshUser = _sshUser.stringValue.length ? _sshUser.stringValue : user;
+	NSString* sshHost = _sshHost.stringValue.length ? _sshHost.stringValue : (_host.stringValue.length ? _host.stringValue : (_server.effectiveSSHHost.length ? _server.effectiveSSHHost : @"сервер"));
+	_passwordHint.stringValue = [NSString stringWithFormat:@"Пароль пользователя %@ на сервере %@ — им же вы входите на рабочий стол.", user, name];
+	_sshPasswordHint.stringValue = [NSString stringWithFormat:@"Пароль SSH для %@@%@, если он отличается.", sshUser, sshHost];
 }
 
 - (void)refreshBppWarning
@@ -478,7 +505,7 @@
 	}
 	NSAlert* alert = [NSAlert new];
 	alert.messageText = @"Пароль SSH на один раз";
-	alert.informativeText = @"Если пароль SSH тот же, он уже подставлен из карточки. Он нужен один раз, чтобы положить ключ. После этого вход по SSH идёт ключом, а пароль в карточке остаётся для рабочего стола.";
+	alert.informativeText = [NSString stringWithFormat:@"Пароль SSH для %@@%@, если он отличается (обычно тот же пароль пользователя). Он нужен один раз, чтобы положить ключ. После этого вход по SSH идёт ключом, а пароль в карточке остаётся для рабочего стола.", user, host];
 	NSSecureTextField* field = [NSSecureTextField new];
 	field.frame = NSMakeRect(0, 0, 260, 24);
 	[self.window endEditingFor:nil];

@@ -116,8 +116,10 @@
 	{
 		BOOL needsPassword = [output rangeOfString:@"password" options:NSCaseInsensitiveSearch].location != NSNotFound;
 		return needsPassword
-		    ? @"На сервере нет права перезапускать xrdp без пароля. Один раз выполните на сервере команды из README "
-		      @"(раздел «Починка xrdp из Дальнего»): они разрешают только перезапуск xrdp и xrdp-sesman."
+		    ? [NSString stringWithFormat:@"На сервере нет права перезапускать xrdp без пароля. Если запускаете sudo на сервере вручную, "
+		                                 @"нужен пароль sudo на сервере — обычно тот же пароль пользователя %@. "
+		                                 @"Один раз выполните команды из README (раздел «Починка xrdp из Дальнего»): они разрешают только перезапуск xrdp и xrdp-sesman.",
+		                                 server.sshUsername.length ? server.sshUsername : server.username]
 		    : @"Перезапуск xrdp на сервере не удался. Подробности — в журнале.";
 	}
 	NSString* xrdp = [self valueFor:@"DALNY_XRDP" inOutput:output];

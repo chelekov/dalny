@@ -1143,8 +1143,8 @@ static NSString* DalnyMs(double ms)
 		NSAlert* alert = [NSAlert new];
 		alert.messageText = changed ? @"Ключ SSH-сервера изменился" : @"Подтвердите сервер SSH";
 		alert.informativeText = changed
-		    ? [NSString stringWithFormat:@"Это может быть другой компьютер. Новый отпечаток:\n%@", fingerprint]
-		    : [NSString stringWithFormat:@"Первое подключение. Отпечаток:\n%@", fingerprint];
+		    ? [NSString stringWithFormat:@"Это может быть другой компьютер.\n\n%@", fingerprint]
+		    : [NSString stringWithFormat:@"Первое подключение.\n\n%@", fingerprint];
 		alert.alertStyle = changed ? NSAlertStyleCritical : NSAlertStyleWarning;
 		if (changed)
 		{

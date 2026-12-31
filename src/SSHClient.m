@@ -438,15 +438,16 @@ static NSString* SSHFailureMessage(NSString* stderrText, int exitCode, NSString*
 	NSString* fingerprint = [self fingerprintForLine:lines.firstObject error:error];
 	if (!fingerprint)
 		return NO;
-	NSString* shown = fingerprint;
+	NSString* endpoint = port == 22 ? host : [NSString stringWithFormat:@"%@:%d", host, port];
+	NSString* shown = [NSString stringWithFormat:@"Адрес: %@\n%@", endpoint, fingerprint];
 	if (changed)
 	{
 		NSString* old = [self storedFingerprintForHost:host port:port likeLine:lines.firstObject];
-		if (old.length > 0)
-			shown = [NSString stringWithFormat:@"%@\n\nБыл раньше:\n%@", fingerprint, old];
+		shown = [NSString stringWithFormat:@"Адрес: %@\n\nБыл раньше:\n%@\n\nНовый отпечаток:\n%@",
+		                                   endpoint, old.length ? old : @"(не найден)", fingerprint];
 		if (log)
-			log([NSString stringWithFormat:@"Новый отпечаток SSH: %@; прежний: %@", fingerprint,
-			                               old.length ? old : @"не найден"]);
+			log([NSString stringWithFormat:@"Ключ SSH для %@ изменился. Новый отпечаток: %@; прежний: %@", endpoint,
+			                               fingerprint, old.length ? old : @"не найден"]);
 	}
 	BOOL trust = askHost ? askHost(shown, changed) : NO;
 	if (!trust)

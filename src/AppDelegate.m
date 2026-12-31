@@ -54,6 +54,7 @@
 	NSMenuItem* fileItem = [NSMenuItem new];
 	NSMenu* fileMenu = [[NSMenu alloc] initWithTitle:@"Файл"];
 	[fileMenu addItemWithTitle:@"Новый сервер" action:@selector(addServer:) keyEquivalent:@"n"];
+	[fileMenu addItemWithTitle:@"Дублировать сервер" action:@selector(duplicateServer:) keyEquivalent:@"d"];
 	[fileMenu addItemWithTitle:@"Импорт сервера…" action:@selector(importServer:) keyEquivalent:@""];
 	[fileMenu addItemWithTitle:@"Экспорт сервера…" action:@selector(exportServer:) keyEquivalent:@""];
 	[fileMenu addItem:[NSMenuItem separatorItem]];
@@ -222,6 +223,26 @@
 - (void)addServer:(id)sender
 {
 	[self openEditor:[DalnyServer newServer]];
+}
+
+
+- (void)duplicateServer:(id)sender
+{
+	(void)sender;
+	DalnyServer* source = [self selectedServer];
+	if (!source)
+		return;
+	DalnyServer* copy = [DalnyServer serverFromDictionary:[source dictionaryRepresentation] newIdentity:YES];
+	if (!copy)
+		return;
+	/* Duplicate never carries password, private/public SSH key, certificate fingerprint, or connectMethod. */
+	copy.certFingerprint = @"";
+	copy.sshPublicKey = @"";
+	copy.connectMethod = @"";
+	copy.name = [source.displayTitle stringByAppendingString:@" (копия)"];
+	[[ServerStore sharedStore] addServer:copy];
+	[self reload];
+	[self openEditor:copy];
 }
 
 - (void)editServer:(id)sender

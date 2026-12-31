@@ -155,14 +155,14 @@ static NSString* SSHFailureMessage(NSString* stderrText, int exitCode, NSString*
 	BOOL launched = [task launchAndReturnError:&launchError];
 	if (!launched)
 	{
-		unlink(keyPath.fileSystemRepresentation);
+		[self removeTempSecret:keyPath];
 		if (error)
 			*error = launchError ?: SSHError(3, @"Не удалось запустить ssh.");
 		return NO;
 	}
 	[task waitUntilExit];
 	NSData* errData = [errPipe.fileHandleForReading readDataToEndOfFile];
-	unlink(keyPath.fileSystemRepresentation);
+	[self removeTempSecret:keyPath];
 	if (task.terminationStatus == 0)
 		return YES;
 	NSString* errText = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding] ?: @"";
@@ -487,6 +487,36 @@ static NSString* SSHFailureMessage(NSString* stderrText, int exitCode, NSString*
 	                          error:NULL];
 	chmod(root.fileSystemRepresentation, 0700);
 	return [root stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+}
+
+// A one-off private key file for a short check. The caller removes it with removeTempSecret:.
++ (NSString*)writeTempSecret:(NSString*)pem prefix:(NSString*)prefix error:(NSError**)error
+{
+	NSString* directory = [SSHClient makePrivateDirectory];
+	[[NSFileManager defaultManager] createDirectoryAtPath:directory
+	                          withIntermediateDirectories:YES
+	                                           attributes:@{NSFilePosixPermissions : @0700}
+	                                                error:NULL];
+	NSString* path = [directory stringByAppendingPathComponent:prefix.length ? prefix : @"key"];
+	NSString* text = [pem stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
+	if (![text hasSuffix:@"\n"])
+		text = [text stringByAppendingString:@"\n"];
+	NSError* writeError = nil;
+	if (![text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&writeError])
+	{
+		[[NSFileManager defaultManager] removeItemAtPath:directory error:NULL];
+		if (error)
+			*error = writeError ?: SSHError(3, @"Не удалось записать временный ключ.");
+		return nil;
+	}
+	chmod(path.fileSystemRepresentation, 0600);
+	return path;
+}
+
++ (void)removeTempSecret:(NSString*)path
+{
+	if (path.length)
+		[[NSFileManager defaultManager] removeItemAtPath:[path stringByDeletingLastPathComponent] error:NULL];
 }
 
 + (void)removeLeftoverFiles
